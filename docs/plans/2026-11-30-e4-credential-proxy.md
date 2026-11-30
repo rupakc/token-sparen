@@ -228,9 +228,10 @@ committed first and does not depend on a stage. A section per stage (`screening`
 gives the exact stage model id. It is the same id for `--model`, the init record and the request
 body, and suffixes such as `[1m]` are not allowed. The section also gives the allowed auxiliary
 models with their response ids and standard-price locations (D5), and the allowed top-level body
-fields, client tool types and `context_management` edit types. Each stage uses only its **resolved
-policy**: its own section and the `[models]` entries of its models, in canonical JSON. Every policy
-hash in this spec is the hash of that, so adding the confirmation section never changes screening.
+fields, client tool types, content types (below) and `context_management` edit types. Each stage
+uses only its **resolved policy**: its own section and the `[models]` entries of its models, in
+canonical JSON. Every policy hash in this spec is the hash of that, so adding the confirmation
+section never changes screening.
 
 **Probes.** Before any check, `HEAD /api/hello` and `GET /v1/models` (with any query) get a local
 404 with or without a token. They count as `probe`, not as refusals, and are never forwarded. These
@@ -253,12 +254,17 @@ another request. Checks run in this order:
    never put on the list, typed tool-search tools included, because the API can sample more than
    once for them; `context_management` with no other key than `edits`, and only allowed edits,
    **never compaction**; `speed` and `service_tier` absent or `standard` and
-   `standard_only`/`auto`; in `system` and `messages`, every `source` object has the type `base64`,
-   `text` or `content`, at any depth of the content (`tool_result` included). Tool definitions and
-   the `input` of tool calls are not content, so they are not searched. `inference_geo`,
-   `mcp_servers`, `container`, `fallbacks`, `thread` and `compaction` may never be put on the list
-   of allowed fields. Compaction is excluded because its usage is billed outside the top-level
-   counts.
+   `standard_only`/`auto`; in `system` and `messages`, only allowed content types (below), and
+   every `source` object has the type `base64`, `text` or `content`, at any depth of the content
+   (`tool_result` included). Tool definitions and the `input` of tool calls are not content, so
+   they are not searched. The **content types** are the `type` values of all objects in the
+   content, `source` objects excepted. They have a list because beta headers are not restricted,
+   and a block can switch on a feature: with a beta header, `tool_addition` in a system message can
+   define any tool, server tools included. `tool_definition` and every type that starts with `mcp_`
+   or `compact` are never put on this list. If the client needs inline definitions, D3 must change
+   first. `inference_geo`, `mcp_servers`, `container`, `fallbacks`, `thread` and `compaction` may
+   never be put on the list of allowed fields. Compaction is excluded because its usage is billed
+   outside the top-level counts.
 
 **Parsing.** Before the JSON parser runs, a linear scan that skips strings counts brackets and
 commas. It refuses a nesting depth over 64 or more than 1,000,000 of these characters. Only one
@@ -547,7 +553,8 @@ set-aside, because only one run can be open and every admission checks the cap i
 **Reservation.** For every `/v1/messages` request:
 
 ```
-input_bound = min(body bytes + 20,000, CTX)      (CTX if the body holds any image or document)
+input_bound = min(body bytes + expanded + 20,000, CTX)
+              (CTX if the body holds any image or document)
 reserve     = input_bound x input price x 2 + max_tokens x output price
 ```
 
@@ -555,16 +562,22 @@ The factor 2 is the one-hour cache write, the dearest input class. Above a model
 threshold, `input_bound` uses the larger of its two prices, so a larger request never reserves
 less. `CTX` bounds the input, and image and PDF tokens do not depend on the encoded size. Below
 `CTX`, the formula assumes at most one token per body byte; 20,000 covers the tokens the API adds
-itself. Images and documents are found at any depth, `tool_result` content included. `M` is the
-reserve at `CTX` and the maximum output, for the dearest model the stage allows. This is
-conservative but **not a proven bound**. The only independent stop is a provider-side spending
-limit on a dedicated workspace, which the owner sets before the first `authorise` and records
-there, with the workspace settings. `count_tokens` is free and needs no reservation.
+itself. Images and documents are found at any depth of the content (as in D3), `tool_result`
+included. `expanded` covers `tool_reference` blocks, which the API replaces with whole tool
+definitions. The docs do not say whether repeats are billed again, so each one counts as the
+largest definition in `tools` (as ASCII JSON; this assumes that the API does not keep the
+original spelling of numbers or whitespace). With a typed tool other than `custom`, whose
+definition is not in the body, one reference makes `input_bound` `CTX`. `M` is the reserve at `CTX`
+and the maximum output, for the dearest model the stage allows. This is conservative but **not a
+proven bound**. The only independent stop is a provider-side spending limit on a dedicated
+workspace, which the owner sets before the first `authorise` and records there, with the workspace
+settings. `count_tokens` is free and needs no reservation.
 
 **Settle.** A response is `known` only if all of these hold:
 
 - **Complete:** a full 2xx JSON body, or a 2xx stream with one `message_start`, at least one
-  `message_delta`, a final `message_stop` and no `error` event.
+  `message_delta`, one `message_stop` with nothing but `ping` events after it, and no `error`
+  event.
 - **Usage:** for a stream, start from the usage in `message_start`. Each field that is present and
   not null in a `message_delta` replaces the earlier value, because the counts are cumulative. The
   result needs `input_tokens` and `output_tokens` as integers from 0 to 1,000,000,000, and at least
@@ -573,15 +586,19 @@ there, with the workspace settings. `count_tokens` is free and needs no reservat
 - **Model:** the response model is in the policy's list of response ids for the requested model.
   The list holds exact ids only. It starts with the requested id; others are added in a reviewed
   commit.
-- **Iterations:** if `usage.iterations` is present, every entry has the type `message`. Each token
+- **Iterations:** if `usage.iterations` is present and not null, it is not empty and every entry
+  has the type `message`. Each token
   class sums to its top-level count. The top-level counts are then priced **once**; the entries
   are only a check.
 - **Cache split:** if the total or any count of the split is not 0, the 5-minute and 1-hour counts
-  are both there and add up to the total, and there are no others. Otherwise their price is
+  are both there and add up to the total, and all others are 0 or null. Otherwise their price is
   unclear.
-- **No server tools:** all `server_tool_use` counts are absent or 0.
+- **No server tools:** all `server_tool_use` counts are absent, null or 0.
 - **Location:** `usage.inference_geo` is absent, null, or in the policy's list of values at the
   standard price. That list starts with `global`.
+- **Speed and tier:** `usage.speed` and `usage.service_tier` are each absent, null or `standard`.
+  These two and the location are not counts. So they must hold for **every** usage that was read,
+  the entries of `iterations` included, and a later value never hides an earlier one.
 
 The price comes from the exact `PRICE_TABLE` entry of the requested model (never from a prefix),
 with decimal arithmetic, and the amount is rounded up once. `message_cost_usd` is not used: it
@@ -593,8 +610,8 @@ counts invalid values as 0 and uses floats. A test compares the two for valid co
 |---|---|
 | A `known` response | its list price (`known`) |
 | A complete non-2xx response | $0 (`known`; an assumption, see D9). A provider spending stop also counts if the response is incomplete, as long as its error can be read in full (for a 402, always). Then the charge is the full reservation |
-| The location `us` (documented at 1.1 times the price), whatever else is wrong; this row comes first among the 2xx responses whose body has no encoding (an encoded body cannot be read). It also cannot be seen after a malformed or too large part of the response, which is an accepted limit: the charge is then the full reservation, and the next reconciliation checks it | the larger of 1.1 x the reservation and, if its usage can be priced, 1.1 x the list price (`estimated`), and stop `overcharge` |
-| Anything else: lost connection, timeout, `error` event, incomplete or unknown usage, another model or location, an encoded body, a crash or the drain deadline | the full reservation (`estimated`), without a stop |
+| The location `us` (documented at 1.1 times the price), the speed `fast` (2 times; both together 2.2 times), whatever else is wrong; this row comes first among the 2xx responses whose body has no encoding (an encoded body cannot be read). It also cannot be seen after a malformed or too large part of the response, which is an accepted limit: the charge is then the full reservation, and the next reconciliation checks it | this factor times the larger of the reservation and, if its usage can be priced, the list price (`estimated`), and stop `overcharge` |
+| Anything else: lost connection, timeout, `error` event, incomplete or unknown usage, another model, location, speed or tier, an encoded body, a crash or the drain deadline | the full reservation (`estimated`), without a stop |
 
 An `overcharge` or a provider spending stop is synced as `stop` **before** its `settle`, in the
 same critical section as admission. From then on, the run sends no new or waiting requests; those
@@ -966,12 +983,17 @@ real backend, `entry.sh` and proxy run against a scripted fake Messages API on t
 1. **Record mode** (`--record`) needs no stage section in the policy. The stage model comes from
    `--model`, and `CTX`, maximum output and `M` from `[models]`. A model that is not in `[models]`
    is refused and written down, so it can be added in a reviewed commit. Apart from that, record
-   mode accepts any top-level field, tool type and context edit, except the fields that D3 can
-   never allow. The fake upstream costs nothing, so unknown typed tools and typed tool-search tools
-   are accepted too, and the client behaves normally. Each typed tool is written down, and the
-   reviewer looks it up in the docs. If the client needs a server tool, it cannot be put on the
-   list: D3 and D5 must change first. It writes them to `W/rehearsal/observed-<stage>-<arm>.json`
-   and never counts as a pass. A reviewed commit copies the needed values into the policy.
+   mode accepts any top-level field, tool type, content type and context edit (but never compaction
+   edits), except the fields that D3 can never allow. The fake upstream costs nothing, so unknown
+   typed tools and typed tool-search tools are accepted too, and the client behaves normally. Each
+   typed tool is written down, and the reviewer looks it up in the docs. If the client needs a
+   server tool, it cannot be put on the list: D3 and D5 must change first. It writes them to
+   `W/rehearsal/observed-<stage>-<arm>.json` and never counts as a pass. It also writes down the
+   largest `expanded` (D5) of each arm. A reviewed commit copies the needed values into the policy.
+   Before check mode, a reviewer must also go through the content types that a fake API cannot show
+   (for example `thinking`, `redacted_thinking`, `image`, `document` and `tool_reference`), and add
+   each one that the client can send and that is safe. Safe means that it cannot add a tool that is
+   not in `tools`, and that the reservation covers its cost.
 2. **Check mode** (without `--record`) enforces the policy. It writes
    `W/rehearsal/<stage>/<arm>.json` with the rehearsal id and the result of every check. A new
    result replaces only the same stage's and arm's file. `smoke` and `run` need a passing file

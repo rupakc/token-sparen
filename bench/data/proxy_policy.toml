@@ -1,0 +1,23 @@
+# What the E4 proxy accepts (bench/proxy_policy.py; spec 2026-11-30-e4-credential-proxy.md, D3).
+# `ctx` is the largest context window that any option enables, and `max_output` the standard
+# limit of the synchronous Messages API (the 300K limit is for the Message Batches API only).
+# Also read on 2026-11-30, with no larger value: the context windows and beta headers pages.
+# The sections `screening` and `confirmation` are added after the offline rehearsal (R1).
+
+# source: https://platform.claude.com/docs/en/models/overview (2026-11-30)
+# source: https://platform.claude.com/docs/en/models/sonnet-5-5/overview (2026-11-30)
+[models."claude-sonnet-5-5"]
+ctx = 1000000
+max_output = 128000
+
+# source: https://platform.claude.com/docs/en/models/overview (2026-11-30)
+# source: https://platform.claude.com/docs/en/models/opus-5-5/overview (2026-11-30)
+[models."claude-opus-5-5"]
+ctx = 1000000
+max_output = 128000
+
+# source: https://platform.claude.com/docs/en/models/overview (2026-11-30)
+# source: https://platform.claude.com/docs/en/models/haiku-5-5/overview (2026-11-30)
+[models."claude-haiku-5-5"]
+ctx = 1000000
+max_output = 128000

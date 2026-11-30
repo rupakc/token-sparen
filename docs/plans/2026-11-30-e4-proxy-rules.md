@@ -23,14 +23,14 @@
 - The modules import only the standard library, `bench.streamjson` (prices only: `PRICE_TABLE`, `ModelPrice`, `CACHE_WRITE_5M`, `CACHE_WRITE_1H`). A model needs an **exact** key in `PRICE_TABLE`; `price_for` is not used, because it matches prefixes. Only `proxy_meter` imports `proxy_policy`, never the other way round.
 - Amounts are integer micro-USD. A list price in USD per million tokens equals micro-USD per token. Prices are converted with `Decimal(str(price))`. Every amount is calculated exactly (in a local decimal context with a precision of 60) and rounded **up** once, at the end. `message_cost_usd` is not used: it counts invalid values as 0 and uses floats.
 - A body is never changed. Input from a client or the API never raises anything but the defined exceptions: `BodyRefused` for a body, and none for a response. `RecursionError` and `MemoryError` while a body is parsed or checked are `BodyRefused`; for a 2xx response in the meter (also while it buffers), they are a parse error: the reason is `incomplete`, and a stream is frozen. A complete non-2xx response still costs 0. `KeyboardInterrupt` passes.
-- Exceptions and results never hold body or response text. They have fixed reason codes, and no such error is chained. Only these names from a body are kept, each up to 100 characters: the fields, tool types and edits of `Accepted`, and `BodyRefused.model` in record mode. In `Accepted`, a longer name becomes `sha256:` and the first 16 hex digits of its hash, so different names stay different. In `BodyRefused.model`, it becomes None.
+- Exceptions and results never hold body or response text. They have fixed reason codes, and no such error is chained. Only these names from a body are kept, each up to 100 characters: the fields, tool types and edits of `Accepted`, and `BodyRefused.model` in record mode. In `Accepted`, a longer name becomes `sha256:` and the first 16 hex digits of its hash, so different names stay different. A name that starts with `sha256:` is hashed too. In `BodyRefused.model`, it becomes None.
 - Request and response JSON is parsed by one strict function, `proxy_policy.strict_json(raw: bytes) -> Any`. Apart from interruptions, it raises only `ValueError("parse")`, with nothing chained: UTF-8 only, and no repeated key, `NaN`, infinite number or lone surrogate at any depth.
 - `bool` is never a number. A token count from a response is at most 1,000,000,000; a larger one is not valid. So no amount can be above the journal's limit.
 - Tests use synthetic data and no network. The full check set in `CLAUDE.md` passes before the commit.
 
 ## Review Focus
 
-1. A price or token count gives a result that binary floats would round down by one micro-USD. (Tasks 1 and 3)
+1. A price or token count gives a result that binary floats would round differently. A search over random values (Task 1) found only results that were one micro-USD too **high**, none that were too low. (Tasks 1 and 3)
 2. An image, document or `url` source deep inside a `tool_result`. (Task 2)
 3. Stream events cut anywhere by the network: in a UTF-8 character, between `\r` and `\n`, or one byte at a time. (Task 3)
 4. A stream with `message_stop` but without `message_delta`, or an `error` event after `message_delta`. (Task 3)
@@ -99,7 +99,7 @@ def reservation(
 
 `sha256` is the hash of canonical JSON (sorted keys and sorted lists, compact, ASCII). It covers the stage name (`record` in record mode), the stage model, the lists, aliases and locations, and the `[models]` entries of the allowed models only. So another stage's section or an unused model never changes it. In record mode, `response_ids` is only the model itself, and `locations` is `{"global"}`.
 
-`PolicyError` also for: a missing stage or a stage other than `screening` and `confirmation`; the stage model missing from `aliases`; different models in `aliases` and `locations`; a model that is missing from `[models]` or is not an exact key of `PRICE_TABLE`; a price that is not above 0, or a model with a `long_threshold` and a long price that is not above 0; a field in `NEVER_FIELDS`; `fields` without `model`, `messages` or `max_tokens`; a context edit that starts with `compact`; a server tool type (below) or `custom` in `tool_types`; `global` missing from a location list, or `us` in it; one response id used for two models; `max_output` above `ctx`. `ctx` is from 1 to 10,000,000. An unreadable or malformed file is `PolicyError` too.
+`PolicyError` also for: a missing stage or a stage other than `screening` and `confirmation`; the stage model missing from `aliases`; a model listed as its own alias; different models in `aliases` and `locations`; a model that is missing from `[models]` or is not an exact key of `PRICE_TABLE`; a price that is not above 0, or a model with a `long_threshold` and a long price that is not above 0; a field in `NEVER_FIELDS`; `fields` without `model`, `messages` or `max_tokens`; a context edit that starts with `compact`; a server tool type (below) or `custom` in `tool_types`; `global` missing from a location list, or `us` in it; one response id used for two models; `max_output` above `ctx`. `ctx` is from 1 to 10,000,000. An unreadable or malformed file is `PolicyError` too.
 
 **Server tool types:** every type that starts with `web_search`, `web_fetch`, `code_execution`, `tool_search`, `mcp_toolset` or `advisor` (`SERVER_TOOL_PREFIXES`). They can never be on the list. Task 2 says how record mode handles them.
 
@@ -265,7 +265,7 @@ MAX_EVENT, MAX_JSON = 16 * 1024 * 1024, 64 * 1024 * 1024
 
 2b sends the rest only after `finish` and the journal's sync. It also holds the **end of the HTTP message** (the last chunk, or the headers if the body is empty). So a stream without a final event never looks complete before its charge is synced. If more than `MAX_EVENT` bytes are held back, 2b may break the client's connection, but it keeps reading the response.
 
-**Stream format.** Lines end in `\n`, `\r\n` or `\r`, and one `\r\n` can be cut between two calls. After a `\r`, the meter does not wait for a possible `\n`. If the next byte is `\n`, it belongs to the event that was just closed and may be sent with the next bytes. An empty line ends an event. One byte order mark at the start is ignored. Several `data:` lines are joined with `\n`, one space after the colon is removed, and comments and other fields are ignored. If there are several `event:` lines, the last one counts. An event with neither `event:` nor `data:` is ordinary and ignored. **Every** other event must have data that the strict parser reads as an object with a string `type`. If `event:` is there, it must equal this `type`. Anything else is a parse error: an `event:` without data too, and any bytes after the last closed event at the end of the response (a comment or an unfinished line too; only the `\n` of a split `\r\n` is allowed). Only `event:` and `data:` values must be UTF-8; ignored lines are not decoded. An event above `MAX_EVENT`, or a JSON body above `MAX_JSON`, is `too_large`. After a parse error or a limit, the meter stops parsing and frees its buffers; only the counts continue. Data after a final event is still parsed, because only a correct end gives a known cost.
+**Stream format.** Lines end in `\n`, `\r\n` or `\r`, and one `\r\n` can be cut between two calls. After a `\r`, the meter does not wait for a possible `\n`. If the next byte is `\n`, it belongs to the event that was just closed and may be sent with the next bytes. An empty line ends an event. One byte order mark at the start is ignored. Several `data:` lines are joined with `\n`, one space after the colon is removed, and comments and other fields are ignored. If there are several `event:` lines, the last one counts. An event with neither `event:` nor `data:` is ordinary and ignored. **Every** other event must have data that the strict parser reads as an object with a string `type`. If `event:` is there, it must equal this `type`. Anything else is a parse error: an `event:` without data too, and any bytes after the last closed event at the end of the response (a comment or an unfinished line too; only the `\n` of a split `\r\n` is allowed). Only `event:` and `data:` values must be UTF-8 (an `event:` value that is replaced later too); ignored lines are not decoded. An event above `MAX_EVENT`, or a JSON body above `MAX_JSON`, is `too_large`. After a parse error or a limit, the meter stops parsing and frees its buffers; only the counts continue. Data after a final event is still parsed, because only a correct end gives a known cost.
 
 **`finish`**, first match wins. `full` is `(reserved, "estimated")`:
 
@@ -321,6 +321,117 @@ MAX_EVENT, MAX_JSON = 16 * 1024 * 1024, 64 * 1024 * 1024
 - [ ] **Step 3:** Implement Task 3.
 - [ ] **Step 4:** Run the tests, lint, format and types: all pass.
 
+### Task 3a: Content types, references, speed and tier
+
+Added after the code review. Where it differs from Tasks 1-3, this task is right. Sources (read
+2026-11-30): the docs pages on mid-conversation system messages (tool changes), the tool search
+tool, fast mode and the Messages API reference. In short:
+
+- With the beta header `inline-tools-2026-09-15`, a `role: "system"` message can hold
+  `{"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {...}}}`. The
+  definition is any entry of `tools`, server tools included. `tool_addition` and `tool_removal` can
+  also hold `{"type": "tool_reference", "name": ...}`, `mcp_tool_reference` or
+  `mcp_toolset_reference`.
+- `tool_reference` blocks (with `tool_name`) in a `tool_result` load the definitions of deferred
+  tools, and these "count as input tokens like any other tool definition". The docs give no limit on
+  references or repeats, and do not say whether repeats are billed again.
+- `usage.speed` is `fast` or `standard`. Fast mode costs 2 times the standard price and also applies
+  on top of the cache and location factors. `usage.service_tier` is `standard`, `priority`, `batch`
+  or null.
+
+**Files:** Modify `bench/proxy_policy.py`, `bench/proxy_meter.py` and their two test files.
+
+**Interfaces (changes):**
+
+```python
+# proxy_policy
+Reason = Literal[..., "block"]
+Policy.content_types: frozenset[str] | None  # None: record mode
+Accepted.content_types: frozenset[str]
+Accepted.expanded: int  # for `reservation`
+
+
+def reservation(
+    policy, model, *, body_bytes: int, expanded: int, media: bool, max_tokens: int
+) -> int: ...
+
+
+# proxy_meter
+ChargeReason = Literal[..., "fast_speed", "speed", "tier"]
+```
+
+**Policy.** Each stage needs the list `content_types`, with the same name rules as `tool_types`. It
+is part of the resolved policy and its hash. It is `PolicyError` if it has `tool_definition` or a
+type that starts with `mcp_` or `compact`. The list comes from record mode (R1) **and** from a required review, because a fake API cannot
+show every type that a real response makes the client send back. Before check mode, the reviewer
+goes through the types that the API returns or client tools create (at least `thinking`,
+`redacted_thinking`, `image`, `document`, `tool_reference`, and nested types such as the `direct`
+of a `caller`), and lists each one that the client can send and that is safe. A type is safe if it
+cannot add a tool that is not in `tools`, and if the reservation covers its cost. `tool_reference`
+is safe, because it only loads tools from `tools` and `expanded` covers its cost.
+
+**Body check.** These rules extend the content search of rule 6, so they do not run for
+`count_tokens`, which gives `content_types` empty and `expanded` 0. The search visits the same
+objects as before, with one exception (below).
+
+1. `block` comes before `source`: the whole content is searched for both, and then `block` wins.
+2. For each visited object except an object that is itself the value of a `source` key (objects in a `source` **list** are checked as usual): if `type` is there, it must be a
+   string (in both modes). In a stage, it must be in `content_types`. An object without `type` is
+   accepted, but the **value** of a key `tool`, if it is an object, must have a string `type` (in
+   both modes). So an inline definition never gets past the list by leaving out its type. Anything
+   else is `block`. `cache_control` objects and the like need their types (`ephemeral`) on the list
+   too. An object under `source` keeps its own rule, also if it is found in an unusual place, and
+   the objects **inside** it are checked as usual.
+3. In record mode, all string types are accepted and written down in `Accepted.content_types` (long
+   names as for the other fields). This includes the types that can never be put on the list,
+   because the fake upstream costs nothing. Record mode does not search the value of `definition`
+   in an object with the type `tool_definition`, so the reason is never a misleading `source`. A
+   stage refuses this type anyway. If record mode shows `tool_definition` in normal traffic, D3
+   must change before that stage can run.
+4. `expanded` is the number of visited objects whose type is `tool_reference` times the largest
+   `len(json.dumps(tool))` (ASCII, default separators) of the entries in `tools`, or 0 if `tools` is absent or empty. This assumes that the API does not keep the original spelling of numbers and the whitespace of a definition. If it does, a definition can be larger than this (an accepted limit, like one token per byte). If there is a reference and any entry has a type other than `custom`, `expanded` is
+   `MAX_CTX`, because the definition of such a tool is not in the body.
+
+**Reservation.** `input_bound = CTX if media else min(body_bytes + expanded + 20_000, CTX)`.
+`expanded` must be an int of at least 0, like `body_bytes`. `M` does not change.
+
+**Meter.** "Every usage read" means the usage of a JSON body. For a stream, it means a `usage`
+object at the top of **any** event and in its `message`, also in events that are out of order. It also means every object in the `iterations` list of such a usage, when it is read, so before the merge. The three values below are checked in every usage read, and the merge never hides one:
+
+- `inference_geo` `us` and `speed` `fast` are premiums. Row 3 applies if one was seen. The factor is 1.1 for `us`, 2 for `fast`, and 2.2 for both, also if they were seen in different usages, in either order. The amount is the ceiling of the factor x the
+  larger of `reserved` and the list price (if it can be calculated, as before), rounded once. The
+  cost is `estimated`, the stop is `overcharge`, and the reason is `us_location` if `us` was seen,
+  otherwise `fast_speed`. The fallback for resource errors in `finish` uses the same factor. A
+  `fast` response ends the campaign, like `us`: the request never asks for it, so a basic
+  assumption about the price is wrong.
+- Any other `inference_geo` that is not absent, null or in `rules.locations`: `location`.
+- Any other `speed` that is not absent, null or `standard`: `speed`. A `service_tier` that is not
+  absent, null or `standard`: `tier`. All three are `full` without a stop. In row 4, the order is
+  `model`, `usage`, `location`, `speed`, `tier`, `server_tool`, `iterations`, `cache_split`.
+- `Charge.usage` and the other rules do not change.
+
+- [ ] **Step 1: Write the failing tests** (the existing ones get the new list and parameter).
+
+| Test | Asserts |
+|---|---|
+| `test_policy_errors`, `test_a_valid_stage_policy`, `test_the_hash_covers_only_the_resolved_policy`, `test_record_policy`, `test_the_limits_themselves_are_valid` | also cover `content_types`, with each never-allowed type and prefix |
+| `test_inline_tool_definitions_are_refused` | `web_search_20260318`, a custom tool and an MCP toolset, each defined in `tool_addition` in a system message, a user message, `system`, a `tool_result` and a document's content: `block` in a stage, also with `tool_addition` and `tool_reference` on the list; a `tool` object without a type or with a list as its type: `block` in both modes; a `tool_addition` and a `tool_removal` with a listed `tool_reference` are accepted |
+| `test_content_types` | one unlisted type at each place of the content is `block`, and the same body with it on the list is accepted; `cache_control` needs `ephemeral`; a type that is null, a number, a list or an object is `block` in both modes; an object without a type is accepted; types in `tools`, in a tool call's `input` and in `source` objects are not content types, but those of objects inside a `source` are, and those in a `source` list too |
+| `test_the_first_reason_wins` | also `edit`, `block`, `source`, `max_tokens` in this order |
+| `test_block_comes_before_source` | in both orders within the body, and at different depths |
+| `test_record_mode_accepts_and_records_the_rest` | also all content types, `tool_definition` and `mcp_tool_reference` included. A definition whose schema has the properties `source` and `type` (`image`) is accepted and changes nothing, but `definition` in an object of another type is searched as usual |
+| `test_references_expand` | 0, 1, 2 and 40 references (also the same name again, nested ones, and ones in `tool_addition`), two tools of different sizes, non-ASCII text (counted as ASCII escapes), `tools` absent or empty, and a typed tool (`MAX_CTX`); a `custom` type is not a typed tool. A reference in a tool call's `input` does not count |
+| `test_reservation_values`, `test_nothing_reserves_more_than_m`, `test_reservation_caller_errors` | also with `expanded`: exact values, at the `CTX` limit and one below it, and -1, a bool and a float are `ValueError` |
+| `test_hostile_bytes_only_raise_body_refused` | also pieces with the new types; `expanded` is used for the reservation |
+| `test_count_tokens` | unlisted types and inline definitions are accepted; `content_types` is empty and `expanded` is 0 |
+| `test_long_names`, `test_reasons_hold_no_content` | also for content types and `block` |
+| `test_each_row`, `test_the_first_row_wins` | also `speed`, `tier` and `fast_speed`: each other string, a number, a bool, a list and an object; `standard` and null are `ok`; the new order |
+| `test_premium_amounts` (replaces `test_us_location_amounts`) | `us`, `fast` and both, for a list price below, equal to and above `reserved`, and without a price: the ceiling of 1.1, 2 and 2.2 times the larger one, rounded once (an amount where rounding twice would differ); also in the resource error fallback, and with `us` and `fast` in different usages, in both orders |
+| `test_a_later_value_never_hides_an_earlier_one` | for each of the three values: a bad one in `message_start`, in an early delta, in the usage and the `message.usage` of a `ping`, in an entry of `iterations` (which a later delta replaces) and in the first of two deltas, followed by a good one: the same reason as without the good one. Also in an event after `message_stop` for `us` and `fast`, and with a parse error after them. An entry of `iterations` in a JSON body counts too |
+
+- [ ] **Step 2:** Run them: the new ones fail. **Step 3:** Implement Task 3a. **Step 4:** Run both
+  test files, the perf test, lint, format and types: all pass.
+
 ### Task 4: Checks, review and push
 
 - [ ] **Step 1:** Change every condition in both modules once (policy loading, body checks, `scan`, `feed` and its stream parser, `finish`, pricing, and every helper), one at a time, in a copy (as in part 1). Each change must fail a test, or the review log explains why it has no effect.
@@ -355,4 +466,30 @@ MAX_EVENT, MAX_JSON = 16 * 1024 * 1024, 64 * 1024 * 1024
     13 all conditions in both modules; 14 long prices of 0; 15 synthetic policies; 16 part 1 first, and
     the push steps.
 
-This plan must pass a cold review without blockers before Task 1 starts.
+- **Drift check** (Tasks 1-3): four code findings, each fixed after a failing test: price products
+  outside the local decimal context, resource errors in `finish`, an invalid `event:` value that is
+  replaced later, and names that look like a hash. Weaker tests were strengthened, except for the
+  check that `raw` is unchanged (`bytes` cannot change). The spec and plan wording was corrected.
+- **One change at a time** (671 changes, 29 not noticed): the real gaps got tests, and four pieces
+  of redundant code were removed. After the drift fixes: 674 changes, 8 not noticed. None of them
+  changes a result: `stage not in STAGES` (the file allows no other section), the surrogate
+  pre-check (only speed), `match` and `not match` in `scan` (the pattern always matches; needed for
+  types), `_frozen` in `_give_up` (nothing is parsed after it), and three checks for None that
+  another condition already covers (needed for types).
+- **Code review** (4 important findings, 1 nit; all accepted): the official docs confirm that a
+  message can define tools, and that definitions loaded by references are billed as input. They do
+  not say how repeats are billed. Task 3a has the new rules.
+
+This plan must pass a cold review without blockers before Task 1 starts. Task 3a was added later
+and must pass one of its own before its code is written.
+
+- **Review of Task 3a** (no blockers, 2 majors, 7 minors). All were accepted and fixed before its
+  code, with a self-review only:
+  - **Majors.** 1: a required review of the types that a fake API cannot show. 2: the entries of
+    `iterations` are checked too.
+  - **Minors.** 3 and 4 premiums from different usages and the places where a usage is read; 5
+    empty `tools`; 6 the assumption about number spelling (recorded, not changed); 7 `source` lists;
+    8 the order of `edit` and `block`; 9 record mode also writes down the largest `expanded`.
+- **One change at a time, with Task 3a** (742 changes): the same 8 as above were not noticed, and
+  none in the new rules. Task 3a's code had no drift check or code review of its own, only a
+  self-review. The last cold review of the whole implementation covers it.

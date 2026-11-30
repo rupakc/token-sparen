@@ -104,6 +104,9 @@ isolation · `freeze` frozen plugin · `backends` fake and Docker runs · `strea
 external chain anchors · `report`, `e4`, `svg` the published report · `budget_log`, `budget` the
 durable spending journal of the E4 proxy and its rules (nothing uses them yet;
 [spec](../docs/plans/2026-11-30-e4-credential-proxy.md),
-[plan](../docs/plans/2026-11-30-e4-budget-journal.md)) · `credentials` the credential
+[plan](../docs/plans/2026-11-30-e4-budget-journal.md)) · `proxy_policy` (with
+`data/proxy_policy.toml`), `proxy_meter` which requests the E4 proxy accepts, what each one
+reserves and what its response costs (nothing uses them yet;
+[plan](../docs/plans/2026-11-30-e4-proxy-rules.md)) · `credentials` the credential
 file checks · `cli` this command line · `pilot`, `pilot_plan`, `pilot_state`, `pilot_verdict` the
 standalone API-key pilot.

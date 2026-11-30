@@ -1978,3 +1978,21 @@ and the two new issues they found.
   above its reservation needs an `overcharge` stop first. After an append, no error is ever
   reported as a refusal. The spec is no longer reviewed cold as a whole: each part's plan is, until
   there are no blockers (decided by the drafter under the owner's delegation).
+- 2026-11-30 E4 proxy rules (part 2a, plan `2026-11-30-e4-proxy-rules.md`; nothing uses them yet, so
+  E4 does not change). `bench/proxy_policy.py` loads the policy, checks request bodies without
+  changing them (size and depth before the parser runs) and calculates reservations.
+  `bench/proxy_meter.py` calculates charges: a cost is `known` only if everything about the
+  response is clear, otherwise the whole reservation counts. It releases only whole, checked,
+  ordinary stream events and freezes the stream at the first final event, parse error or limit.
+  Prices need an exact `PRICE_TABLE` key, amounts are exact decimals rounded up once, and above a
+  long-context threshold a reservation uses the larger price. In `data/proxy_policy.toml`, the
+  context windows and the standard (synchronous) output limits come from the official model pages
+  (read 2026-11-30); its stage sections follow the offline rehearsal (R1).
+  The code review found that the spec had missed API features that beta headers switch on (Task 3a,
+  with its own cold review): a block in a message can define any tool, server tools included. So
+  the `type` values in the content now have a list too (`content_types`), and `tool_definition`,
+  `mcp_*` and `compact*` can never be on it. Because R1's API is fake, a reviewer must also add the
+  types that only real responses cause. References to tools add the size of the largest definition
+  each to the reservation. A `fast` response counts 2 times and ends the campaign, like `us` (1.1
+  times; both 2.2). Any other unclear location, speed or service tier, in any usage of a response,
+  makes the cost the full reservation.
