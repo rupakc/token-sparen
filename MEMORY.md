@@ -1996,3 +1996,12 @@ and the two new issues they found.
   each to the reservation. A `fast` response counts 2 times and ends the campaign, like `us` (1.1
   times; both 2.2). Any other unclear location, speed or service tier, in any usage of a response,
   makes the cost the full reservation.
+- 2026-12-01 Owner decisions: speed first. Ship a **0.x preview release** with the real results of
+  88 runs (44 Mini tasks, `baseline` and `token-sparen`, API key), whatever they show and without a
+  quality claim. This replaces "no 0.x preview release". The v1.0 gate does not change. Key safety
+  must not hold up the benchmark, so these runs have no proxy, the API key is in the containers, and
+  the scrub is off (disclosed). The E4 proxy (parts 1 and 2a are built) is paused before 2b.
+  `bench/preview.py` runs the comparison apart from E4's stages, from an exact commit and without a
+  tag. The method was fixed before any run (`docs/reports/preview-method.md`). Set by the drafter:
+  all agent runs come before the oracle check and grading, so they never compete for memory, and
+  `run_campaign(policy=None)` skips the subscription quota and stops at a rate failure.

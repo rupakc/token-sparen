@@ -269,7 +269,7 @@ class _Campaign:
         tasks: Mapping[str, Task],
         workspace: Path,
         frozen: FrozenPlugin | None,
-        policy: QuotaPolicy,
+        policy: QuotaPolicy | None,
         grader: TaskGrader,
         keep_images: frozenset[str],
         clock: Callable[[], float],
@@ -461,6 +461,8 @@ class _Campaign:
                     self._pause("plugin_changed", detail=str(exc)[:500])
                     raise _Stop("plugin_changed") from exc
             self._disk_floor(key)
+            if self.policy is None:  # billed by API key: no subscription quota
+                return
             now = self.clock()
             readings = self.account.readings()  # account-wide (fix round 1, I1)
             starts = self.account.starts()
@@ -602,6 +604,10 @@ class _Campaign:
         self.ledger.append(end)  # the commit point of the run
         if graded and arm.state == "stream" and out.state_out is not None:
             self._promote(key, end)
+        if self.policy is None and out.status == ("infra_fail", "rate"):
+            # without a quota check nothing would slow down the retries
+            self._pause("rate", key=key.id)
+            raise _Stop("paused_five_hour")
         if kind == "infra_fail" and sub in _STOP_AT_ONCE:
             self._pause(sub, key=key.id)
             raise _Stop(_STOP_AT_ONCE[sub])
@@ -619,7 +625,7 @@ def run_campaign(
     tasks: Mapping[str, Task],
     workspace: Path,
     frozen: FrozenPlugin | None,
-    policy: QuotaPolicy,
+    policy: QuotaPolicy | None,
     grader: TaskGrader,
     keep_images: frozenset[str],
     clock: Callable[[], float] = time.time,
@@ -636,7 +642,8 @@ def run_campaign(
     """Run (or resume) ``keys`` of the ledger's campaign stage; see the module docstring.
     Keys of another campaign or stage, or naming an unknown task or arm, are skipped and the
     result is then at best ``incomplete``. Raises `UnsupportedHost` for a Docker backend on
-    Windows."""
+    Windows. ``policy=None`` (API-billed runs, the 0.x preview only): no quota check, and a rate
+    failure stops the campaign."""
     require_benchmark_host(backend)
     _private_dir(workspace)
     acct = Account(default_account_dir() if account is None else account)

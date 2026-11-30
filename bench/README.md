@@ -84,6 +84,16 @@ environment and network access, so set a provider-side limit first and revoke th
 afterwards. Exit codes: `0` done, `1` the attempt stopped the pilot (or
 an unexpected error), `2` a refusal.
 
+## 0.x preview comparison (never part of E4)
+
+`python -m bench.preview run --out W --key-file F`, then `python -m bench.preview grade --out W`:
+44 Mini tasks, `baseline` and `token-sparen`, billed by an API key
+([method](../docs/reports/preview-method.md)). Run it from a clean clone of a commit. `W` needs
+`toolchain/`, the two templates, the dataset, `grade-venv/` and the Mini images. It uses the E4
+scheduler, grader and statistics, but no tag, plan, quota or anchors, so it can never support the
+v1.0 gate. Agent code can read the API key. `run` can be repeated after a stop. The private result
+is `W/preview.json`.
+
 ## Dry run
 
 `python -m bench run --dry-run --campaign ci --out DIR` runs screening, grade, analyse, power,

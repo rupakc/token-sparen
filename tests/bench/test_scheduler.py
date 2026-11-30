@@ -197,7 +197,7 @@ def _run(
     *,
     clock: Clock | None = None,
     grader: Any = None,
-    policy: qt.QuotaPolicy = POLICY,
+    policy: qt.QuotaPolicy | None = POLICY,
     wait: bool = False,
     keep: frozenset[str] = frozenset(),
     frozen: fz.FrozenPlugin | None = None,
@@ -532,6 +532,25 @@ def test_crash_resume_property(
 
 
 # --- typed failures ------------------------------------------------------------------------
+
+
+def test_no_policy_skips_the_quota_and_stops_at_a_rate_failure(tmp_path: Path) -> None:
+    led = _ledger(tmp_path)
+    failed: list[str] = []
+
+    def plan(req: bk.RunRequest) -> str:
+        if not failed:
+            failed.append(req.key_id)
+            return "infra_fail/rate"
+        return "ok/success"
+
+    backend = ScriptBackend(plan)
+    keys, clock = _keys(), Clock()
+    _account(led).record_reading(qt.QuotaReading(T0, "owner", "weekly", 99.0, None), now=T0)
+    status = _run(tmp_path, backend, keys, led, policy=None, clock=clock, wait=True)
+    assert status == "paused_five_hour" and len(backend.calls) == 1 and clock.sleeps == []
+    assert _run(tmp_path, backend, keys, led, policy=None, clock=clock) == "complete"
+    assert len(backend.calls) == 1 + len(keys)
 
 
 def test_rate_requeues_without_attempt(tmp_path: Path) -> None:
