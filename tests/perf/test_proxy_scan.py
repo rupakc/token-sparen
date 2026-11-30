@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 import pytest
 from perfutil import perf_factor
@@ -16,23 +17,26 @@ def _string(pair: bytes) -> bytes:
     return b'"' + pair * ((SIZE - 2) // len(pair))
 
 
-INPUTS = {
-    "text": (_string(b"a") + b'"', True),
-    "backslashes": (_string(b"\\\\") + b'"', True),
-    "quotes": (_string(b'\\"') + b'"', True),
-    "open text": (_string(b"a"), False),
-    "open backslashes": (_string(b"\\\\"), False),
-    "open quotes": (_string(b'\\"'), False),
-    "spaces": (b" " * SIZE, True),
-    "empty strings": (b'"" ' * (SIZE // 3), True),
-    "digits": (b"1" * SIZE, True),
+# built inside each test: on Linux, forked workers of other perf tests inherit what is kept here,
+# and it counts towards their memory limit
+INPUTS: dict[str, tuple[Callable[[], bytes], bool]] = {
+    "text": (lambda: _string(b"a") + b'"', True),
+    "backslashes": (lambda: _string(b"\\\\") + b'"', True),
+    "quotes": (lambda: _string(b'\\"') + b'"', True),
+    "open text": (lambda: _string(b"a"), False),
+    "open backslashes": (lambda: _string(b"\\\\"), False),
+    "open quotes": (lambda: _string(b'\\"'), False),
+    "spaces": (lambda: b" " * SIZE, True),
+    "empty strings": (lambda: b'"" ' * (SIZE // 3), True),
+    "digits": (lambda: b"1" * SIZE, True),
 }
 
 
 @pytest.mark.perf
 @pytest.mark.parametrize("name", INPUTS)
 def test_scan_is_linear(name: str) -> None:
-    raw, valid = INPUTS[name]
+    build, valid = INPUTS[name]
+    raw = build()
     assert SIZE - 3 <= len(raw) <= SIZE
     start = time.perf_counter()
     if valid:
