@@ -1944,3 +1944,11 @@ and the two new issues they found.
   are refused before the commitment. Shared with E4: a built-in plugin never hides another entry,
   tool names ignore case, the token-sparen fallback needs clean, unnamed startup hooks, and
   stream records are split only at newlines (raw U+0085/U+2028/U+2029 could lose a run's result).
+- 2026-11-30 API-key pilot complete: all 8 attempts ended `go` (private results, never published).
+  The key file and raw logs are deleted; the pilot state stays and allows no further attempts.
+  Before E4 can run: (1) resolve the env scrub (D6); keeping the real credential out of the
+  containers (for example a host-side proxy) needs its own spec and reviews; (2) E4 has no
+  API-key mode (`screening` and `confirmation` take OAuth only), which needs an owner decision;
+  (3) calibrate the competitors' probes and the `TOOL_MARKERS` check. Watch how often
+  token-sparen acts in E4 runs, and report it. Never pick tasks or lower the 2000-token floor
+  to change the result.
