@@ -1,9 +1,11 @@
 # E4 credential proxy and API-key budget
 
-Status: revision 11 (after cold reviews 1-10; the fixes for review 10 have had a self-review but no
-cold review yet), not implemented. On 2026-11-30 the owner delegated the design decisions and asked
-for repeated self-review. Money, keys, signatures and changes to the gate stay with the owner.
-Nothing here authorises spending, an API key or a real run. It replaces the credential, quota and
+Status: revision 13 (after cold reviews 1-12), not implemented. The fixes for review 12 have had a
+self-review only. This spec gets no more full cold reviews. It is built in small parts instead, and
+the plan of each part must pass a cold review without blockers **before** any of its code is
+written (Order of work). On 2026-11-30 the owner delegated the design decisions and asked for
+repeated self-review. Money, keys, signatures and changes to the gate stay with the owner. Nothing
+here authorises spending, an API key or a real run. It replaces the credential, quota and
 model-selection parts of `2026-11-27-token-sparen-m5.md`. Its grading, freeze, gate statistics and
 anchor checks stay.
 
@@ -66,13 +68,14 @@ that injects the user's own token. The pilot's approval and budget do not carry 
 
 ### D1. Topology and lifecycle
 
-- New modules, standard library only: `bench/proxy.py` (HTTP) and `bench/budget.py` (journal and
-  arithmetic). They import only `streamjson` and `jsonstore` from outside, so the pilot's import
+- New modules, standard library only: `bench/proxy.py` (HTTP), `bench/budget_log.py` (the journal's bytes) and `bench/budget.py` (its rules and arithmetic). They import only `streamjson` and `jsonstore` from outside, so the pilot's import
   test still holds. `bench/ledger.py` does not change its file handling: the journal has its own
   writer and reader (D5).
 - `DockerBackend` gets a `ProxyFactory`. Its `open(req)` returns a session with `url`, `run_token`,
-  `secret` (for the leak scan), `revoke()` and `close() -> ProxyReport`. `RunOutcome` gains
-  `proxy: ProxyReport | None` and `stop: StopReason | None` (D6). The factory holds the key, the
+  `secret` (for the leak scan), `revoke()` and `close() -> ProxyReport`. `RunOutcome` gains `proxy:
+  ProxyReport | None` and `stops: tuple[StopReason, ...]` (D6). It has all the run's stops in
+  order: the proxy's, and then the leak scan's, which the backend adds after the scan. `end.proxy`
+  copies this list, so a normal leak never counts as a mismatch. The factory holds the key, the
   journal, the scope and the policy; the backend never reads them from an environment.
 - Each run gets its own listener in the scheduler process. If that process dies, so does the
   listener, and a surviving container can no longer reach the API with our key.
@@ -99,16 +102,17 @@ that injects the user's own token. The pilot's approval and budget do not carry 
   was attempted, or the container's removal cannot be confirmed with the daemon (a Docker error or
   timeout included), the process acts **as if it had crashed**. If the journal fails, the proxy
   revokes the run at once but keeps the listener open. The request that met the failure and every
-  later one get the 503 from D4. A watcher thread runs `docker kill` on the container, so the main
-  thread's `docker run` returns, with the host's backstop as the fallback. The main thread then
-  closes the listener and all upstream sockets, and tries to remove the container. After that it
-  writes nothing more for this run: no scan, quarantine, `stop`, `run_close`, result file or ledger
-  `end`. It exits with 13. The run directory stays as it is, readable only by the owner, and may
-  hold a leaked key until recovery. The next `run`, `smoke` or `budget recover` finishes the run.
-  This path has no durable stop, because every restart is an owner action. An internal error in the
-  proxy is not a hand-over (D6 row 2). It also applies if a leak's `stop` cannot be recorded or the
-  quarantine fails. So quarantine never deletes the evidence first, and a closed run never holds
-  leaked contents.
+  later one with this run's token get the 503 from D4, even though the token is revoked. Requests
+  without this token still get a 401. A watcher thread runs `docker kill` on the container, so the
+  main thread's `docker run` returns, with the host's backstop as the fallback. The main thread
+  then closes the listener and all upstream sockets, and tries to remove the container. After that
+  it writes nothing more for this run: no scan, quarantine, `stop`, `run_close`, result file or
+  ledger `end`. It exits with 13. The run directory stays as it is, readable only by the owner, and
+  may hold a leaked key until recovery. The next `run`, `smoke` or `budget recover` finishes the
+  run. This path has no durable stop, because every restart is an owner action. An internal error
+  in the proxy is not a hand-over (D6 row 2). It also applies if a leak's `stop` cannot be recorded
+  or the quarantine fails. So quarantine never deletes the evidence first, and a closed run never
+  holds leaked contents.
 - **Other failures after `run_open`.** The backend catches every exception from here on, so a
   `BackendError` never leaves `run` without the `ProxyReport`. If the listener, secret file or
   proxy fails, the result is an internal error (D6 row 2). For any other error, such as a refused
@@ -118,8 +122,8 @@ that injects the user's own token. The pilot's approval and budget do not carry 
   1. checks that write nothing: host, credential variables (D2), identity (D5) and the key file;
   2. the account lock, and `bench.lock` for step 3;
   3. recovery (below), even if step 4 then refuses the command;
-  4. all other checks: stops, authorisation, reconciliation, attempts, approval flags, rehearsal and
-     clean smokes.
+  4. all other checks: a retired key (not checked before, because recovery may need it), stops,
+     authorisation, reconciliation, attempts, approval flags, rehearsal and clean smokes.
 - **Recovery** works only on an open run of the **same** campaign and workspace (budget id,
   `W/budget.json` and workspace hash). Otherwise it changes nothing, refuses and names the open
   run's campaign. Run directories in `run_open` are relative to `W`. Recovery removes leftover
@@ -137,10 +141,10 @@ that injects the user's own token. The pilot's approval and budget do not carry 
   `budget recover --lost-workspace --campaign C` is the only way to close the run. It needs a valid
   journal and no `--out` or key. Under the account lock, it confirms that no bench container is
   left, settles the open reservations in full, syncs a `stop` with reason `unscanned` (which
-  retires the key) and a `campaign_end`, and then writes `run_close`. It never reads or deletes a
-  directory, and the owner is told to delete what is left of it. It refuses if the workspace
-  recorded in `init` is still `ready`. For this check, `init` also keeps the workspace's path
-  (user-local, never published).
+  retires the key) and a `campaign_end` (unless the campaign has already ended), and then writes `run_close`. After a crash, it repeats
+  only the records that are missing. It never reads or deletes a directory, and the owner is told
+  to delete what is left of it. It refuses if the workspace recorded in `init` is still `ready`.
+  For this check, `init` also keeps the workspace's path (user-local, never published).
 - **Locks**, always in this order: account lock, `bench.lock`, journal lock. There is **one**
   `bench.lock`, `W/bench.lock`, which grading uses today. `LocalSwebench.grade` takes it for each
   harness run, so `preflight` and `grade` must not hold it around the grader (`locked` is not
@@ -155,23 +159,28 @@ that injects the user's own token. The pilot's approval and budget do not carry 
   `run`, `smoke` and `rehearse` hold the account lock for their whole life and `bench.lock` around
   each container (D9 describes the processes of `rehearse`). The journal lock is
   `<home>/.token-sparen-bench/budget-journal.lock`, outside `budget/`, so taking it never creates
-  `budget/`. Everything that writes takes it, the first `init` included. Reads take no lock,
-  because the reader ignores a torn last line. `budget` commands take only the journal lock and
-  hold it for the whole check and write, so they also work during a run (`recover` takes all
-  three). Timeouts: none for the account lock (a second command is refused at once, as today), 6 h
-  for `bench.lock` (as today) and 30 s for the journal lock. After 30 s a `budget` command fails,
-  and for the proxy it is a journal failure (hand-over). If `bench.lock` times out, the command
-  exits with 2 (`StoreBusy` joins `_REFUSALS`). `run_open` is only written under `bench.lock`, so
-  the ledger `start` then has no `end` and is treated like a crash before the container.
+  `budget/`. Everything that writes takes it, the first `init` included. Reads take it too, because a read without it could mix an old torn tail with the line that replaces it. Commands that only read (`status`, for example) hold it only for this read, and never create the state's parent directory. `budget` commands take only the journal lock and
+  hold it for the whole check and write, so they also work during a run. There are three
+  exceptions. `end-campaign` and `reconcile` first take the account lock, so they are refused while
+  a scheduler lives, even if it only waits. `recover` takes all three locks, but `--lost-workspace`
+  only the account and journal locks, because its `bench.lock` is lost. Both forms of `recover`
+  make the host check first. Timeouts: none for the account lock (a second command is refused at
+  once, as today), 6 h for `bench.lock` (as today) and 30 s for the journal lock. After 30 s a
+  `budget` command fails, and for the proxy it is a journal failure (hand-over). If `bench.lock`
+  times out, the command exits with 2 (`StoreBusy` joins `_REFUSALS`). `run_open` is only written
+  under `bench.lock`, so the ledger `start` then has no `end` and is treated like a crash before
+  the container.
 
 ### D2. Credentials
 
 - **Real key.** `--key-file` replaces `--token-file`. `read_token`'s file checks stay (0600, owned
   by the user, no link, one open), and the value must start with `sk-ant-api`. `read_token` itself
   does not change. E4 always gives it a path and checks the prefix afterwards, so the variable for
-  the file's path is not used. Real commands refuse to run while `ANTHROPIC_API_KEY`,
-  `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` is set. The value stays in memory. It is
-  never in a child process's environment, argv, a file we write, a log or an exception message.
+  the file's path is not used. A **real command** is every `python -m bench` command in a workspace
+  that is not a dry run. `bench.pilot` is separate. `run`, `smoke`, `proxy rehearse`, `budget
+  recover`, `preflight` and `grade` refuse to run while `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`
+  or `CLAUDE_CODE_OAUTH_TOKEN` is set. The value stays in memory. It is never in a child process's
+  environment, argv, a file we write, a log or an exception message.
 - **Run token.** `tsb-run-` plus `secrets.token_urlsafe(32)`, new for every attempt, compared with
   `hmac.compare_digest`. It works only on its own listener until it is revoked. It does not
   imitate an Anthropic key. The docs say the key's format affects the fast-mode check and
@@ -195,19 +204,15 @@ that injects the user's own token. The pilot's approval and budget do not carry 
   (`unscanned`, which retires the key). A second check looks only for the key's own forms. Only its
   hits are **key hits**, and only they retire the key (D6). The order is fixed: full scan, key
   check, `stop`, and only then quarantine, which deletes the files. The run token may appear in
-  outputs: it is revoked before they are read, so it is not a leak. While `run` grades, the
-  predictions scan gets the real key as an explicit argument. No run is open at that point, so a
-  key hit there syncs a `key_leak` `stop` with the key's fingerprint, the run's key id
-  (`RunKey.id`) and no run id. Every other hit (`LeakInPredictions`: an `sk-ant-oat` pattern or an
-  unreadable file) syncs an `other_leak` `stop` with the key id. The run stays ungraded, and the
-  scheduler and the CLI handle the exception: `stopped_leak`, exit code 8. After `clear-stop`, the
-  scan is repeated. If it hits again, there is a new stop, and the owner can end the campaign.
-  After a **key hit**, this run's patch can never be graded, so the campaign ends (D5). Each stop
-  is synced before the command reports the hit. If a crash comes first, the next `run` scans the
-  ungraded patches with its key again before it grades them. A standalone `grade` needs no key,
-  because each patch was scanned before its ledger record. The publication check also refuses any
-  `sk-ant-api` pattern. The existing scans and their limits stay: fragments, compressed forms and
-  data already sent elsewhere are not covered.
+  outputs: it is revoked before they are read, so it is not a leak. Each patch is scanned for the
+  key with its run's outputs, before its ledger record. The predictions scan stays as it is today.
+  `LocalSwebench.env()` removes all three variables. While `run` grades, the scan also looks for
+  the real key, as an extra check. Any hit there (`LeakInPredictions`) means that the harness has
+  an error. The command grades nothing, writes no journal record and exits with 8 (the scheduler
+  and the CLI handle the exception). The owner revokes the key and ends the campaign (D5). A
+  standalone `grade` needs no key, because each patch was scanned before its ledger record. The
+  publication check also refuses any `sk-ant-api` pattern. The existing scans and their limits
+  stay: fragments, compressed forms and data already sent elsewhere are not covered.
 
 ### D3. What the proxy accepts
 
@@ -274,9 +279,11 @@ retries as usual. It counts as the refusal `limit`. Every other local refusal in
 most the current run. They cannot use up the scheduler's memory or threads.
 
 The body's bytes are forwarded **unchanged**. Beta headers are recorded and not restricted: the
-docs say a gateway must not allowlist them. Features that change the price are stopped by the
-body rules, and by the settle rules in D5. Refusals are counted by reason. What they mean for
-the run's status is in D6.
+docs say a gateway must not allowlist them. Features that change the price are stopped by the body
+rules, and by the settle rules in D5. Refusals are counted by reason. A **refusal** is only a local
+answer from this section while the token is valid. It is not a probe, nor an answer after a
+`cap_hit`, `cut_off`, stop, internal error or revocation. This meaning applies in D6, D9 and
+`refused_runs`. What refusals mean for the run's status is in D6.
 
 ### D4. Forwarding
 
@@ -302,10 +309,10 @@ the run's status is in D6.
   `Set-Cookie`, `anthropic-organization-id` and `anthropic-workspace-id` (private account data).
   Framing is redone as needed. Server-sent events are flushed as they arrive. A parser reads a copy
   and never changes the bytes. It holds back only the **end** of a response until its `settle`, and
-  any `stop`, is synced: the `message_stop` event of a stream, or the last byte of any other
-  response. Everything before that passes at once. So a client that waits for the end never sends
-  its next request before this charge and its stops count. If that sync fails, the end is never
-  sent, and the connection is aborted.
+  any `stop`, is synced: the whole last event of a stream (`message_stop` or `error`), the last
+  byte of any other body, or the headers if the body is empty. Everything before that passes at
+  once. So a client that waits for the end never sends its next request before this charge and its
+  stops count. If that sync fails, the end is never sent, and the connection is aborted.
 - **Failures.** Before response headers: a DNS, TLS or connection failure gives a 502 `api_error`,
   and a timeout gives a 504 `timeout_error`. Neither sets `x-should-retry`, so the client's normal
   retries apply. After response headers, the client connection is aborted **without** a final
@@ -372,8 +379,8 @@ on.
 repaired:
 
 - an `overcharge`, or a reconciliation that also fails with its one correction (D9), in smokes too.
-  Both are durable stops that cannot be cleared;
-- a key hit in the predictions (D2);
+  Neither can be cleared;
+- a hit in the predictions scan (D2);
 - a run graded as `agent_fail/budget` is wrong because of a harness error (D6);
 - the owner ends it for another reason;
 - while a stage is in progress, an input of its rehearsal id has changed and cannot be restored
@@ -383,24 +390,25 @@ repaired:
   campaign goes on with its table. Between stages, the policy, the price table and the harness may
   change (D7).
 
-**An ended campaign.** The `stop` for an `overcharge`, a failed correction (`reconcile`) or a key
-hit in predictions ends the campaign at once. Code cannot see the other cases, so the owner records
-them with `budget end-campaign`. This writes a `campaign_end` record with the time, the reason
-and the number of graded runs so far. Neither can be undone. Once a campaign has ended, every
-command refuses that would go on with it or use its results: `run` (with `--plan-only`), `smoke`,
-`authorise`, `reconcile`, `clear-stop`, `invalidate`, `calibrate`, `preflight`, `freeze`,
-`proxy rehearse`, `power`, `grade`, `gate` and `report --publish`. `gate` and `report` (the second
-with and without `--publish`) check this **first**, whatever the ledger and reconciliations say.
-A private `report` is labelled `ended`. `budget recover`, the `status` commands, `analyse` and
-`anchors publish` still work. The gate's statistics and rules do not change; this is a check
-before them.
+**An ended campaign.** The `stop` for an `overcharge`, the second `internal` stop for one key id
+(D6) and the failed record of a correction (D9) end the campaign **by themselves**. Code cannot see
+the other cases, so the owner stops the scheduler and records them with `budget end-campaign`. This
+takes the account lock, then the journal lock, needs that no run is open, and writes a
+`campaign_end` record with the time and the reason. Nothing can be undone. `run_open` also refuses
+an ended campaign. Once a campaign has ended, every command refuses that would go on with it or use
+its results: `run` (with `--plan-only`), `smoke`, `authorise`, `reconcile`, `clear-stop`,
+`invalidate`, `calibrate`, `preflight`, `freeze`, `proxy rehearse`, `power`, `grade`, `gate` and
+`report --publish`. `gate` and `report` (the second with and without `--publish`) check this
+**first**, whatever the ledger and reconciliations say. A private `report` is labelled `ended`.
+`budget recover`, the `status` commands, `analyse` and `anchors publish` still work. The gate's
+statistics and rules do not change; this is a check before them.
 
-The owner could also end a campaign because of its results, and code cannot prevent that. So every
-published report gives the number of earlier campaigns in this host's journal that ended, or were
-left unfinished, after a `stage_fixed` (`abandoned_campaigns`). This count comes from the journal.
-The report says that it covers only this host. The owner decides whether to start a new campaign
-(new id, workspaces, budget and caps). Its results never include those of an earlier one. The
-ended campaign and the reason are also recorded in `MEMORY.md`.
+The owner could also end or leave a campaign because of its results. Code cannot prevent that, and
+the journal cannot tell whether a campaign was finished. So every published report gives the number
+of **other** campaigns in this host's journal with a `stage_fixed`, whatever became of them
+(`other_campaigns`). The report says that it covers only this host. The owner decides whether to
+start a new campaign (new id, workspaces, budget and caps). Its results never include those of an
+earlier one. The ended campaign and the reason are also recorded in `MEMORY.md`.
 
 **`R` must be well above normal.** For `stage_fixed`, `R` must be at least 5 times the largest
 known charge of any clean smoke of that stage. For confirmation, it must also be at least twice the
@@ -409,9 +417,10 @@ count here, just as for the run cap, so an outage cannot raise `R`. They do coun
 projection. The check runs **once**, before `stage_fixed`, which is refused if it fails.
 
 **State.** There is **one** journal for this host and all its campaigns:
-`<home>/.token-sparen-bench/budget/journal.jsonl`, with `<home>` from the password database
-(looked up only for real state). Real commands refuse a different `$HOME` or a set
-`TOKEN_SPAREN_BENCH_STATE`. Directories are 0700 and files 0600, with no links.
+`<home>/.token-sparen-bench/budget/journal.jsonl`, with `<home>` from the password database (looked
+up only for real state). Every real command that uses this state refuses a different `$HOME` or a
+set `TOKEN_SPAREN_BENCH_STATE`. The table below says what else each command checks. Directories are
+0700 and files 0600, with no links.
 
 - **Created in one step.** The first `budget init` writes the journal with its `host` record (a
   random host id and salt) to a new temporary directory next to `budget/`, syncs both, renames the
@@ -437,8 +446,8 @@ projection. The check runs **once**, before `stage_fixed`, which is refused if i
 | `anchors publish` | yes | yes | yes, with a warning | yes |
 | `budget init` | yes | only as a repeat that changes nothing | only to finish an interrupted `init` | yes |
 | `prepare`, `preflight`, `calibrate`, `freeze`, `proxy rehearse` | yes | yes | no | no |
-| `budget authorise`, `budget end-campaign` | no | yes | no | yes |
-| `budget reconcile`, `budget clear-stop` | no | yes | no | no |
+| `budget authorise` | no | yes | no | yes |
+| `budget reconcile`, `budget clear-stop`, `budget end-campaign` | no | yes | no | no |
 | `budget recover` | no | yes | only `--lost-workspace`, with a valid journal | only for its own run |
 | `run`, `smoke` | no | yes | no | only for their own run, which recovery closes first |
 | `run --plan-only`, `power`, `invalidate`, standalone `grade`, `gate` | no | yes | no | no |
@@ -450,8 +459,12 @@ projection. The check runs **once**, before `stage_fixed`, which is refused if i
   `proxy rehearse` makes these checks.
 
 A workspace cannot be moved: the owner moves it back. A dedicated provider workspace holds exactly
-one campaign. If the whole state directory **and** the workspace are lost, code cannot notice it.
-The provider limit is then the only stop, and the runbook says to back up the directory.
+one campaign. If all of `budget/` is lost, only a workspace that still has its `budget.json`
+notices it. With a **new** workspace, code cannot tell this from a first setup. `budget init` would
+then start a new journal without the earlier spending, retired keys, ended campaigns or
+`other_campaigns`. So before the first `init` on a host, the runbook has the owner confirm that
+there was never a campaign there, or restore the backup. The provider limit is then the only stop,
+and the runbook says to back up the directory.
 
 **Writing.** A record is one JSON line and counts only **with** its newline. The reader always
 ignores bytes after the last newline, even if they are valid JSON, and the next append first cuts
@@ -465,9 +478,10 @@ unknown and that `budget status` shows it. The same rules apply to `power-histor
 Windows, which only runs dry runs, files use `os.fsync`; directories are not synced, and POSIX
 modes are not checked. Everything else is the same.
 
-**Records.** Amounts are integer micro-USD, rounded up. Every record except `host` has the budget
-id of its campaign. Scopes, stages, stops and checkpoints belong to one campaign. Only one run may
-be open on the whole host.
+**Records.** Every id (budget, run, request, stop and reconciliation) is a new `uuid4().hex`,
+unique in the whole journal. Amounts are integer micro-USD, rounded up. Every record except `host`
+has the budget id of its campaign. Scopes, stages, stops and checkpoints belong to one campaign.
+Only one run may be open on the whole host.
 
 | Record | Fields besides time | Rule |
 |---|---|---|
@@ -476,15 +490,15 @@ be open on the whole host.
 | `authorise` | scope, cap, R, price date, table and policy hash, attested values | see above |
 | `stage_fixed` | stage, ledger header, R, price date, policy hash, price entries; for confirmation also the plan and its hash | once per stage |
 | `smoke_result` | run id, clean or not, reasons, rehearsal id | once, after a smoke's `run_close` |
-| `run_open` | run id, scope, key id, attempt, run directory, R, M, rehearsal id, key fingerprint | no other run open, no uncleared stop, and the scope has at least `R + M` left |
+| `run_open` | run id, scope, key id, attempt, run directory, R, M, rehearsal id, key fingerprint | no other run open, the campaign has not ended, no uncleared stop, no failed reconciliation without a passing correction, and the scope has at least `R + M` left |
 | `reserve` | run id, request id, model, amount | the run is open; the request id is new |
 | `settle` | run id, request id, amount, `known` or `estimated`, reason, usage | once per reservation, while the run is open |
 | `cap_hit` | run id, known total | at most once per run, never after a `cut_off`, before the first refusal is sent |
 | `cut_off` | run id, reason (`provider`, `overcharge` or `scope`) | at most once per run, never after a `cap_hit`, before the first request is refused for this reason |
 | `run_close` | run id | no open reservations left |
-| `stop` / `clear_stop` | stop id, key fingerprint (only for the first two reasons), reason (`key_leak`, `unscanned`, `other_leak`, `internal`, `provider`, `overcharge` or `reconcile`), run id (none for `reconcile` and for leaks in predictions), run key id (only for leaks in predictions) / stop id, text | D6; one `stop` per run and reason (recovery reuses it), or one that is not cleared per run key id and reason without a run; `clear_stop` never for `overcharge`, `reconcile` or a `key_leak` in predictions, and only while no run is open |
-| `campaign_end` | reason, number of graded runs | once per campaign |
-| `reconcile` | checkpoint, Console total, last run id, result, correction text and the corrected record's number (or none) | D9 |
+| `stop` / `clear_stop` | stop id, key fingerprint (only for the first two reasons), reason (`key_leak`, `unscanned`, `other_leak`, `internal`, `provider` or `overcharge`), run id / stop id, text | D6; one `stop` per run and reason (recovery reuses it); `clear_stop` never after the campaign has ended (so never for `overcharge`), and only while no run is open |
+| `campaign_end` | reason | once per campaign, only while no run is open (or by `--lost-workspace`) |
+| `reconcile` | checkpoint, Console total, last run id, result, its own id, correction text and the corrected record's id (or none) | D9 |
 
 The key fingerprint is the first 16 hex digits of sha256(host salt + key). A `stop` with reason
 `key_leak` or `unscanned` holds the fingerprint, and this retires the key **in the same record**.
@@ -592,9 +606,9 @@ run would meet the same invalid key and stop again.
 | A key hit (D2), reason `key_leak` | `stopped_leak` | `clear-stop` after the owner revoked the key. The key is retired for good on this host, in every campaign, cleared or not |
 | Outputs that could not be scanned (D1, D2), reason `unscanned` | `stopped_leak` | `clear-stop` after the owner revoked the key. The key is retired the same way |
 | Any other leak scan hit, reason `other_leak` | `stopped_leak` | `clear-stop` after the owner has looked at the quarantine marker. The key stays valid |
-| An internal proxy error, reason `internal` | `stopped_proxy` | `clear-stop` after the cause is fixed. A journal failure records no stop: the hand-over in D1 applies, also with exit 13 |
+| An internal proxy error, reason `internal` | `stopped_proxy` | `clear-stop`, only if the cause was outside the code (for example a full disk or too little memory). If the fix changes an input of the rehearsal id while a stage is in progress, the campaign ends (D5). A second `internal` stop for the same key id ends the campaign **by itself**, so clearing never allows endless reruns. A journal failure records no stop: the hand-over in D1 applies, also with exit 13 |
 | A provider spending stop: a 402; a 429 with `error.details.error_code` `enforced_spend_limit_reached`; or a 400 whose message starts with `You have reached your specified API usage limits` or `You have reached your specified workspace API usage limits` | `stopped_billing` | `clear-stop` after the owner changed the limit or the billing |
-| An `overcharge`, or a failed correction of a reconciliation (`reconcile`) | `stopped_budget` | never: the campaign ends (D5) |
+| An `overcharge` | `stopped_budget` | never: the campaign ends (D5) |
 | Status `infra_fail/auth` | `stopped_auth` | a valid key (not durable) |
 
 `budget clear-stop --out W --campaign C --stop ID --reason TEXT` clears one stop. It is refused
@@ -619,8 +633,10 @@ while a run is open, and a stop stays in force until its run ends. Until all are
 Without a `cap_hit`, load problems and liveness keep their place in `classify`. So a 401 or 429
 before a tool first acts stays `auth` or `rate`, and a timeout of an arm that is not live stays
 `agent_fail/timeout`, unless row 7 applies. Row 7 is a deliberate change: a run that never reached
-the model measured nothing. If a stop refused no request and `S0` is graded, the run ended
-normally, so `S0` stays.
+the model measured nothing. If a provider or overcharge stop refused no request and `S0` is graded,
+the run ended normally, so `S0` stays. This never applies to an internal error. Row 2 always
+applies then, even if no request was refused, because the proxy's measurement of this run cannot be
+trusted. Agent input cannot cause one (D3), and the `internal` count shows every such attempt.
 
 - **Cut-off runs (row 3).** The harness or the provider ended these runs, not the agent, so they
   are not graded and are not attempts. After an overcharge, they never run again. After `provider`
@@ -646,16 +662,17 @@ normally, so `S0` stays.
   `rate`, and a 5xx status, a stream `error` event or a transport failure for `api`. Failures
   without an HTTP error status, such as a stream `error` event, count as non-2xx responses here.
   Only `/v1/messages` counts, not `count_tokens`. The proxy orders these failures by when each
-  response ended. Only the last one counts. So an earlier upstream failure that the client
-  recovered from never supports a later local refusal, and a local refusal alone never leads to
-  `auth`, `rate` or `api`. Successful requests in between, for example from a background task,
-  change nothing. With requests in parallel, the last failure may not be the one that ended the
-  run. That can give a counted `proxy` failure, never a grade. Other local refusals are only
-  counted and reported per arm. R1 and smoke must show none for the tools' own traffic. If the
-  client's own requests are refused later, the runs end in reason `refused`, so the breaker stops a
-  recurring problem. The owner then ends the campaign if the policy is the cause (D5). A single
-  refusal can also come from agent code and has no further effect. Agent code can trigger requests
-  of its own or rewrite `stream.jsonl`, which is already a disclosed limit.
+  response ended. Only the last one counts, and failures after the revocation, the drain's closed
+  connections included, never count. So an earlier upstream failure that the client recovered from
+  never supports a later local refusal, and a local refusal alone never leads to `auth`, `rate` or
+  `api`. Successful requests in between, for example from a background task, change nothing. With
+  requests in parallel, the last failure may not be the one that ended the run. That can give a
+  counted `proxy` failure, never a grade. Other local refusals are only counted and reported per
+  arm. R1 and smoke must show none for the tools' own traffic. If the client's own requests are
+  refused later, the runs end in reason `refused`, so the breaker stops a recurring problem. The
+  owner then ends the campaign if the policy is the cause (D5). A single refusal can also come from
+  agent code and has no further effect. Agent code can trigger requests of its own or rewrite
+  `stream.jsonl`, which is already a disclosed limit.
 - **Wrapper arms.** `classify`'s existing `infra_fail/proxy` (Headroom's own proxy refused a
   connection) stays, with reason `wrapper`.
 - **Breaker.** `proxy` counts, except for reason `internal`, which already stops the
@@ -704,12 +721,13 @@ normally, so `S0` stays.
   The journal is not hash-chained or anchored, and the report says so. Except for `refused_runs`,
   the counts of attempts above use the **union** of ledger and journal: an event counts if either
   one has it. `report` refuses because of the journal only if the state is not `ready` (D5) or a
-  run is open, and `--publish` also if the campaign has ended. It compares each `end` with the
-  journal by key and attempt, and publishes the number of `end`s per arm that differ as
-  `journal_mismatches`. A difference is an `end.proxy` without a `run_open`, a `run_open` with a
-  null `end.proxy`, or different `cap_hit`, `cut_off` or stops. No failure listed in this spec
-  should cause one, so the report calls a nonzero count unexplained. It never blocks the report or
-  changes a result.
+  run is open, and `--publish` also if the campaign has ended, if the stage's own checkpoint
+  (`screening` or `confirmation`) has no passing record, or if any failed record has no passing
+  correction. It compares each `end` with the journal by key and attempt, and publishes the number
+  of `end`s per arm that differ as `journal_mismatches`. A difference is an `end.proxy` without a
+  `run_open`, a `run_open` with a null `end.proxy`, or different `cap_hit`, `cut_off` or stops. No
+  failure listed in this spec should cause one, so the report calls a nonzero count unexplained. It
+  never blocks the report or changes a result.
 - Each `end` record gains a `proxy` object: request, probe and refusal counts, models, betas,
   `client_cost`, known and estimated charges, `cap_hit`, `cut_off`, stops, `internal` and
   `proxy_reason`. The record itself gains `cost_source`.
@@ -723,7 +741,7 @@ normally, so `S0` stays.
 | `anchors.RUN_CAP` comes from the quota policy | the literal `4`, with the same checks: at most 4 graded runs per publication, the time floor (`anchor_too_fast`) and the five-hour gap. A confirmation block still has at most 4 runs (already checked) |
 | A rate failure waits for quota readings | no attempt counted. With `--wait`, sleep 15 minutes and retry; otherwise `paused_rate`. The third rate failure in a row in one invocation, over all keys, also pauses. Any other status resets the count. A restart is an owner action and starts at zero; spending stays within the caps |
 | `calibrate` projects weekly use | it only stores the disk values and `screening_last_end`, which `power` still checks and also uses as an input. `power` calculates all costs (below) |
-| `power`: over 6 weeks of quota is `underpowered` | over 6 weeks of **planned** runs at the confirmation pace, or over the cap, is `underpowered`. Retries do not count for the pace, because only graded runs do. The report says that time spent on retries comes on top. Optional arms join only if pace, cost and disk still fit. The sizing statistics do not change. A plan that is too expensive for the cap **cannot be recorded**: the owner raises the cap and runs `power` again, or stops. A plan that is `underpowered` for another reason can still run, as today |
+| `power`: over 6 weeks of quota is `underpowered` | over 6 weeks of **planned** runs at the confirmation pace, or too expensive for the cap, is `underpowered`. One test decides this everywhere (the core plan, each optional arm and `stage_fixed`): the plan fits if `projection + R + M <= cap`, also if they are equal. Retries do not count for the pace, because only graded runs do. The report says that time spent on retries comes on top. Optional arms join only if pace, cost and disk still fit. The sizing statistics do not change. A plan that is too expensive for the cap **cannot be recorded**: the owner raises the cap and runs `power` again, or stops. A plan that is `underpowered` for another reason can still run, as today |
 | Exit codes 3 (weekly) and 4 (five-hour) | 3 `paused_budget`, 4 `paused_pace` or `paused_rate`, 12 `stopped_budget`, 13 `stopped_proxy`, 14 `stopped_billing`; the others stay. A refused start because of an uncleared stop is a usage refusal (2) |
 
 Stream rate-limit events stay in the metrics and no longer decide anything. Old ledgers with
@@ -775,8 +793,8 @@ current table, divided by the screening model's price in screening's `stage_fixe
 class, the dearest rate of the confirmation model (base or long) is divided by the cheapest rate
 above 0 of the screening model (base or long). Rates of 0 mean that there is no such tier and are
 left out. The factor is the largest of these ratios and at least 1. The 1.5 allows for a different
-number of tokens per run. The confirmation cap must cover the projection plus `R + M`, or
-`stage_fixed` is refused. The pilot's figures are never an input.
+number of tokens per run. `stage_fixed` is refused if this test fails for the plan. The pilot's
+figures are never an input.
 
 **Fixing the plan.** The first `power` calculates the task count from the screening data and the
 fixed pool. Cap, disk, pace, `R`, model, policy and prices only decide the verdict and the optional
@@ -838,9 +856,13 @@ subscription:
   stay (Headroom manages `ENABLE_TOOL_SEARCH` itself). R1 records each arm's models, betas, tool
   types and tool-search state: whether requests hold a tool with `defer_loading` or a tool-search
   tool. If an arm has tools that could be deferred, such as MCP tools, this state must match its
-  documented default. Baseline and token-sparen must have the same models, betas and tool-search
-  state, or R1 fails. Differences in other arms are accepted as their defaults, and the report
-  names them.
+  documented default, which the stage's policy section holds per arm. Check mode of this one arm
+  checks that. Baseline and token-sparen must also have the same models, betas and tool-search
+  state. Their result files hold these values, but neither file fails because of the other.
+  Instead, every `smoke` and `run` compares the two current files for the stage. It refuses if one
+  is missing, failed or has an old id, or if the values differ. So the comparison always uses the
+  latest results. Differences in other arms are accepted as their defaults, and the report names
+  them.
 - **WebSearch is off for every arm.** `RunRequest.disallowed_tools` is empty by default, so the
   pilot's command stays byte-identical. The scheduler, smoke and rehearsal set it to `WebSearch`,
   which adds `--disallowedTools WebSearch`. One search request can sample several times over its
@@ -862,7 +884,7 @@ It is never sent around the proxy.
 
 **Rehearsal id.** One per stage and arm: the sha256 over the names and contents of
 
-- `bench/proxy.py`, `budget.py`, `backends.py`, `leak.py`, `streamjson.py` (with the price table),
+- `bench/proxy.py`, `budget.py`, `budget_log.py`, `backends.py`, `leak.py`, `streamjson.py` (with the price table),
   `classify.py`, `liveness.py`, the values of `RunSettings` (`bench/scheduler.py`), `arms.py`,
   `arms.toml`, `patch.py`, `prompt.md`, `container/entry.sh`, and the stage's resolved policy (D3);
 - the code, the fake API script and the checks of the rehearsal (`bench/rehearse.py` and its
@@ -886,20 +908,43 @@ the confirmation policy, do not affect it. If an input changes while the stage i
 `run` refuses until it is restored exactly (the same id). If that is impossible, the campaign ends
 (D5).
 
+**Images and disk.** `rehearse` and `smoke` need the task's image from `prepare images` (the
+backend never pulls it) and the same 30 GB of free disk as `run`. Otherwise they refuse before they
+write anything.
+
 **R1, offline** (no key, no cost): `python -m bench proxy rehearse --out W --stage S [--arm A]
 [--record --model ID]`. Without `--arm` it runs every arm of the stage, one after another. It uses
-the task `django__django-9296`, the campaign `rehearsal`, and its own budget state, account lock
-and journal in `W/rehearsal/state/`, with fixed synthetic caps. It never reads or writes the real
-budget state and takes no key file. A rehearsal run has the key id
+the task `django__django-9296`, the campaign `rehearsal`, and a **new** temporary budget state,
+account lock and journal for each arm in each invocation (`W/rehearsal/state/<random>/`), deleted
+at the end. States left by a crash are never used again. Before each arm, the parent removes
+leftover containers of the campaign `rehearsal` and confirms that none is left; otherwise it
+refuses. Only the two children of check 6 share one. So an earlier failure, stop, retired key or
+used-up cap never affects a later rehearsal. The rehearsal code writes the `host`, `init` and
+`authorise` records itself, and a `budget.json` **in the state directory**, not in `W`. Recovery
+gets its identity as an argument: the path of `budget.json`, the workspace and the state directory.
+Real commands always pass the real ones, and only the rehearsal code can pass others. There, the
+workspace in `init` and `budget.json` is `W`. `authorise` has the scope `rehearsal`, `R = M`, a cap
+of `20 x M`, the hash of the policy that applies, today's date and fixed test attestations. In
+check mode, that policy is the stage's resolved policy. In record mode, it is `[models]` and the id
+of `--model`, and the rehearsal id is the fixed text `record`. `M` covers every model in the policy
+that applies. The fake key is random for each state. The parent creates it, keeps it in memory, and
+gives it to every child through a pipe on stdin, never as an argument, environment variable or
+file. So both children of check 6 have the same key. This scope is valid only there, and real
+commands refuse it. Rehearsals never read or write the real budget state, except for the parent's
+check (D5), and take no key file. A rehearsal run has the key id
 `rehearsal/<stage>/<arm>/0/django__django-9296`. Its `n` is counted the same way in its own
-journal, and its directory is `W/rehearsal/runs/<stage>/<arm>/a<n>`, so repeated runs and the
-second child of check 6 get new ones. The **parent** process holds the real account lock, so no
-paid command can run at the same time, and writes the results. It starts each scheduler as a
-**child** process. The child holds the account lock in `W/rehearsal/state/`, then `W/bench.lock`
-(which the parent does not hold), then the journal lock. Only this internal code path can redirect
-the state, and it accepts only the fake upstream. For check 6, the parent kills one child with
-SIGKILL, starts a second one, and records what it finds. The real backend, `entry.sh` and proxy run
-against a scripted fake Messages API on the host.
+journal, and its directory is `W/rehearsal/runs/<random>/a<n>`, with the `<random>` of its state.
+So every invocation and the second child of check 6 get a new one. These directories are kept,
+because their streams are needed for the probe calibration. The **parent** process holds the real
+account lock, so no paid command can run at the same time, and writes the results. It starts each
+runner as a **child** process. A runner does recovery and then one `DockerBackend.run`. It uses no
+stage, ledger, scheduler, grading, preflight, smoke, reconciliation or existing rehearsal result,
+so it needs none of their checks. The host check and the checks of `run_open` apply as in real use.
+The child holds the account lock in its temporary state, then `W/bench.lock` (which the parent does
+not hold), then the journal lock. Only this internal code path can redirect the state, and it
+accepts only the fake upstream. For check 6, the parent kills the first child with SIGKILL during
+its run. It starts a second child, which does only the recovery, and records what it finds. The
+real backend, `entry.sh` and proxy run against a scripted fake Messages API on the host.
 
 1. **Record mode** (`--record`) needs no stage section in the policy. The stage model comes from
    `--model`, and `CTX`, maximum output and `M` from `[models]`. A model that is not in `[models]`
@@ -926,7 +971,7 @@ Check mode must show, for each arm:
    rules of D8 hold;
 5. a planted fake real key is in no container surface (environment, `/proc`, mounts,
    `docker inspect`) and in no output, but the fake upstream does receive it;
-6. after the scheduler is killed with SIGKILL, the container's requests fail, and the next start
+6. after the first runner is killed with SIGKILL, the container's requests fail, and the next start
    removes the container and closes the open run with its reservations charged in full.
 
 R1 also provides real streams for calibrating the competitors' probes, which remains separate work.
@@ -942,13 +987,14 @@ never feeds screening, `power`, the gate or a report, except that its charge set
 `R` (D5). The baseline goes first. The other arms need `--owner-approved-baseline` and the owner's
 approval in chat.
 
-**Attempts.** Each (stage, arm, rehearsal id) gets at most three, counted from `run_open` in the
-journal, crashes included. The second and third need `--owner-approved-retry`, the owner's approval
-in chat, and no clean smoke for that id, whatever made the earlier one unclean. A stop must
-first be cleared. After three unclean attempts, only a reviewed change that fixes the cause (and so
-changes the id) allows more. If there is no such fix, a competitor is `infeasible` (M5's rule);
-for baseline or token-sparen, E4 stops and the owner decides. This is not a way to choose results,
-because smoke results are never evidence.
+**Attempts.** `smoke` exits with 0 if clean and 1 if not. Pauses, stops and hand-overs use the
+codes of `run`, and refusals 2. Each (stage, arm, rehearsal id) gets at most three, counted from
+`run_open` in the journal, crashes included. The second and third need `--owner-approved-retry`,
+the owner's approval in chat, and no clean smoke for that id, whatever made the earlier one
+unclean. A stop must first be cleared. After three unclean attempts, only a reviewed change that
+fixes the cause (and so changes the id) allows more. If there is no such fix, a competitor is
+`infeasible` (M5's rule); for baseline or token-sparen, E4 stops and the owner decides. This is not
+a way to choose results, because smoke results are never evidence.
 
 The journal's `smoke_result` decides whether a smoke is clean. The JSON file is only a readable
 copy. A smoke without this record, for example after a crash, is not clean. A smoke is **clean** if
@@ -981,10 +1027,9 @@ new record. `--checkpoint NAME` takes exactly the names in the table, with `S` a
 checkpoint can be corrected **once**, only if it failed, with `--correction TEXT`. Other repeats
 for this run are refused. After a failed record, every run, smoke and `power`, and every
 `reconcile` except its correction, is refused, under any checkpoint name. The waiting times are the
-owner's duty and are not enforced. If the correction fails too, the command syncs a `stop` with
-reason `reconcile` directly after the record, and the campaign ends (D5). If a crash comes between
-the two, recovery adds the `stop`. Until then, and in general, a checkpoint without a passing
-record blocks the next step. All records are kept.
+owner's duty and are not enforced. If the correction fails too, its failed record ends the campaign
+by itself (D5), so a crash cannot lose this. A checkpoint without a passing record blocks the next
+step. All records are kept.
 
 Smoke cannot prove every assumption. If no request failed, "failed requests are free" stays
 unproven, and text-only requests say nothing about images. The later reconciliations check these
@@ -1028,7 +1073,7 @@ ones.
         `mismatched`, `not_comparable`, `internal`, `no_end`, `refused_runs`, `journal_mismatches`
     (integers, at least 0);
   - `budget`: `power_results` and `cap_increases` (integers, at least 0; null for screening), and
-    `abandoned_campaigns` (an integer, at least 0, counted from this host's journal);
+    `other_campaigns` (an integer, at least 0, counted from this host's journal);
     - the separate definition `exclusion_cause` does not change: `billing` is never an attempt, so
       it is never a cause;
 
@@ -1048,44 +1093,49 @@ Tests use fake keys and local fake upstreams, with no network. X15 also needs Do
 | X2 | A run token works for another run, after its run, or with a conflicting credential | each case gets 401 and forwards nothing; a request queued at revocation is never reserved or forwarded |
 | X3 | The proxy reaches anything else | routes, queries, methods, absolute-form targets, `CONNECT`, `Host`, redirects, proxy variables; no CLI or environment option changes the upstream |
 | X4 | Request smuggling, or agent code that overloads the scheduler | duplicate or bad lengths, `Transfer-Encoding`, duplicate JSON keys; nesting and character limits at their edges, with bodies just under 32 MiB, in parallel, and every parser error gives a 400; every limit in D3 with and without the token, slow headers and bodies, and a client that stops reading; every early answer closes the connection, with a second request hidden in the unread body; `count_tokens` connections close at revocation; probes get a 404 with or without the token |
-| X5 | Forwarding changes or delays the exchange | request bytes and betas are identical; the first event arrives while the upstream is still held open, and only the end of a response waits for its `settle` and `stop`; with a slow sync, a client that waits for the end never gets its next request past a limit or stop; if that sync fails, the end is never sent; error bodies and retry headers pass; the removed headers are absent; each failure in D4 gives its defined response; a broken stream never ends cleanly |
+| X5 | Forwarding changes or delays the exchange | request bytes and betas are identical; the first event arrives while the upstream is still held open, and only the end of a response waits for its `settle` and `stop` (with an empty body, an `error` event and `message_stop`); with a slow sync, a client that waits for the end never gets its next request past a limit or stop; if that sync fails, the end is never sent; error bodies and retry headers pass; the removed headers are absent; each failure in D4 gives its defined response; a broken stream never ends cleanly |
 | X6 | A request costs more than its reservation allows for | one test per refused field, edit, source and tool; unknown fields and models; tools without a `type`; nested media reserves `CTX`, and nested `url` and `file` sources are refused; long-context prices; output limits; every `CTX` covers the largest documented window; an overcharge |
 | X7 | A request is forwarded before its reservation is durable | the fake upstream sees the synced record; a failed sync or a lock timeout at each record forwards nothing and takes the hand-over, also with an OOM, unsafe output or a key leak: no `end`, no quarantine, and recovery finds the leak and retires the key. A crash at each step around the quarantine, and a failed quarantine, never leave a closed run with leaked contents |
-| X8 | A crash or a lost file resets spending | a kill after every record type and at **every byte** of an append, with valid JSON that lacks only its newline (an accepted record is never removed); short writes; failed file and directory syncs; a corrupt earlier line; two first `budget init` commands at once, and taking the journal lock before any setup (neither makes the state look lost); the first `budget init` interrupted at every step, and a repeated `init`; after any `authorise`, every combination of lost files refuses, with a new workspace too, as long as `budget/` or the workspace is left; one campaign's records never affect another, but a retired key and an open run affect all; each command before any setup, every cell of the command table in D5; recovery from another campaign or workspace, also with `--without-key`, changes nothing; `--lost-workspace` ends the campaign, retires the key and frees the host, also with a crash at any step, and refuses if the workspace is `ready`; another workspace with the same campaign; changed `$HOME` or state override; a second scheduler |
+| X8 | A crash or a lost file resets spending | a kill after every record type and at **every byte** of an append, with valid JSON that lacks only its newline (an accepted record is never removed); short writes; failed file and directory syncs; a corrupt earlier line; two first `budget init` commands at once, and taking the journal lock before any setup (neither makes the state look lost); the first `budget init` interrupted at every step, and a repeated `init`; after any `authorise`, a lost journal inside an existing `budget/` refuses with every workspace; a lost `budget/` refuses with every workspace that still has its `budget.json` (a new workspace cannot notice this, as disclosed); one campaign's records never affect another, but a retired key and an open run affect all; each command before any setup, every cell of the command table in D5; recovery from another campaign or workspace, also with `--without-key`, changes nothing; `--lost-workspace` ends the campaign, retires the key and frees the host, also with a crash at any step, and refuses if the workspace is `ready`; another workspace with the same campaign; changed `$HOME` or state override; a second scheduler |
 | X9 | The run cap depends on request size, the scope costs more than its cap, or an unknown cost ends a run | small and largest requests are refused at the same known charge; requests in parallel wait, and with none in flight rules 1 and 2 always fit; known charges stay within `R + M`; three and more unknown responses of any size, then a recovery, leave the status as it is today; unknown costs up to exactly the cap, then one request too many (`cut_off` `scope`, `paused_budget`, and a higher cap continues); without unknown charges the scope cap never interrupts a run; neither `cap_hit` nor `cut_off` follows the other, also with late settlements; a reservation above `M` is never forwarded; `run_open` at exactly `R + M` left; a lowered cap applies to the next run, also between the scheduler's check and `run_open` (no `end`); the minimum for `R` is checked once, and estimated charges never raise it; later smokes are refused, and a changed `R` is refused, also in a race with `stage_fixed`; `L` below the sum of caps is refused; the four scopes stay separate |
 | X10 | Usage is charged wrongly | each rule for `known` and each row of the settle table (merged and repeated deltas, a missing `message_stop`, response ids, iterations that do not add up, cache splits, each location value), including a client disconnect, the drain deadline and a late result after `run_close` |
-| X11 | A status or stop is wrong or hidden | without proxy events, every case of today's `classify` and `collect_outcome` tests gives the same status, above all `auth` and `rate` before a tool acts and the timeout of an arm that is not live; every row with every stop, precedence included; a stop blocks new and waiting requests at once, with the defined response, and stays in force until the run ends; `clear-stop` is refused while a run is open; each stop with and without a refused request, with graded and other statuses, before and after `cap_hit`; an overcharge can never be cleared; an ended campaign is refused by every command listed in D5, above all `gate` and `report --publish`, even if the last response caused the overcharge, every run is graded and all reconciliations passed; `end-campaign` cannot be undone; `abandoned_campaigns` counts ended and unfinished campaigns; `count_tokens` after each limit and stop; recovery never adds a second stop for the same run and reason; recovered upstream failures before a local refusal, in parallel too, and `count_tokens` failures never corroborate; the startup order, with a wrong daemon, Docker down and a container that cannot be removed (nothing is written); another key refuses and changes nothing; `recover --without-key` retires the run's key, also with a crash at any step; unreadable outputs are made readable or retire the key; a key hit in predictions ends the campaign, also with a crash before its `stop`, and every other hit there gives its stop and exit code 8, can be cleared, and stops again if it remains; a retired key is refused in another campaign; key check and `stop` before quarantine; removal that cannot be confirmed (failed, timed out, `inspect` fails) takes the hand-over; a journal failure during a run answers with a 503, kills the container and returns promptly; each failure between `run_open` and classification has the defined `end`, report and attempt count; the timeout of each lock; a crash at each step from container end to `end`, with the same and another key; recovery comes before every refusal, after the last and the third smoke too; only key hits retire a key; the three provider spending responses; recovered and terminal auth errors; local 400, 401 and 403 responses never give `auth`, `rate` or `api`; attempt and breaker counts for each `proxy_reason`; every durable stop survives a crash before `end` and needs exactly its own way to clear; a leaked key is refused for good |
+| X11 | A status or stop is wrong or hidden | without proxy events, every case of today's `classify` and `collect_outcome` tests gives the same status, above all `auth` and `rate` before a tool acts and the timeout of an arm that is not live; every row with every stop, precedence included; a stop blocks new and waiting requests at once, with the defined response, and stays in force until the run ends; `clear-stop` is refused while a run is open; each stop with and without a refused request, with graded and other statuses, before and after `cap_hit`; an overcharge can never be cleared; an ended campaign is refused by every command listed in D5, above all `gate` and `report --publish`, even if the last response caused the overcharge, every run is graded and all reconciliations passed; `end-campaign` is refused while a scheduler holds the account lock or a run is open, `run_open` refuses an ended campaign, and neither can be undone; an internal error without a refused request still gives row 2; the second `internal` stop for one key id ends the campaign; failures during the drain never change row 6; a crash after a `key_leak` stop can be recovered with the key it retired; a run with several stops gives no mismatch; `other_campaigns` counts every other campaign with a `stage_fixed`; `count_tokens` after each limit and stop; recovery never adds a second stop for the same run and reason; recovered upstream failures before a local refusal, in parallel too, and `count_tokens` failures never corroborate; the startup order, with a wrong daemon, Docker down and a container that cannot be removed (nothing is written); another key refuses and changes nothing; `recover --without-key` retires the run's key, also with a crash at any step; unreadable outputs are made readable or retire the key; any hit in the predictions scan exits with 8, grades nothing and writes no journal record;  a retired key is refused in another campaign; key check and `stop` before quarantine; removal that cannot be confirmed (failed, timed out, `inspect` fails) takes the hand-over; a journal failure during a run answers with a 503, kills the container and returns promptly; each failure between `run_open` and classification has the defined `end`, report and attempt count; the timeout of each lock; a crash at each step from container end to `end`, with the same and another key; recovery comes before every refusal, after the last and the third smoke too; only key hits retire a key; the three provider spending responses; recovered and terminal auth errors; local 400, 401 and 403 responses never give `auth`, `rate` or `api`; attempt and breaker counts for each `proxy_reason`; every durable stop survives a crash before `end` and needs exactly its own way to clear; a leaked key is refused for good |
 | X12 | A run is rerun because of its cost, or a capped attempt is not counted | a row 5 run is final, graded, cannot be invalidated in any stage, and stays in the cost comparison, also after an OOM or timeout; each `cut_off` with reason `provider`, `overcharge` or `scope` is counted once in that field, also with a crash before `end`; internal errors (with row 1 too) and attempts without an `end` have their own counts; `cap_hit` with each of rows 1-4, or with a crash before `end`, is counted in `capped_other` even if a later attempt is graded; each count includes invalidated attempts; counts use the union of ledger and journal; every kind of difference is counted in `journal_mismatches` and does not block `report`, and only a missing or invalid journal does; a failed or refused `run_open` leaves no `end` and no attempt; `wall_s` leaves out the proxy's shutdown; `cost_source`, and `client_cost` with side calls; the existing exclusion rule is unchanged |
 | X13 | The gate refuses an honest campaign | a paced confirmation on the virtual clock passes the **unchanged** gate and `check_published` with receipts, at the start, over window edges, with a late plan receipt, after restarts and with retries; the same campaign without the pace fails with `anchor_too_fast`; a block of 5 is refused |
-| X14 | Money or a model changes the plan | boundaries of the projection, pace and cap; `power` reruns after each kind of change and combination (R, M, cap, price, policy, model, disk): the same size, no added optional arms, and none if the inputs are identical or only `calibrate`'s time changed; a screening without a preflight of the whole pool is refused; `invalidate` after a harness replacement is refused; a crash between the plan and its anchor gives exactly one anchor; a plan that the cap does not cover cannot be recorded; an incomplete or ungraded screening is refused, while one with a task that failed in every arm is complete; a resume with fewer, more or other arms, or a changed `keys.json`, is refused before and after `power`; a repeated `preflight` is refused after `power`; a crash or refusal before `stage_fixed` leaves no ledger; changed screening data, preflight or pool, and after the first `power` a screening `invalidate`, or a screening `run` or `grade` that would add anything, are refused, while repeats that add nothing succeed; `power`, `invalidate`, `grade`, `calibrate` and `run --plan-only` in parallel with each other or a run, or with a run open; a plan with outdated inputs is refused; a crash between the two `power` files, and one between `stage_fixed` and the ledger with a new authorisation in between, gives the same plan; crashed and repeated attempts count in the projection; the winning competitor without a clean smoke adds no other competitor but still allows `ts-style`; a single grading failure is not settled, and an `ungradable` run is; both sides of the model factor after a price change, also one before the first screening run, with all combinations of long-context tiers; changed sizing code never changes a later result; changes between `stage_fixed` and the first `run_open` count as during the stage; the confirmation policy does not change the screening's id; no cost value can be entered by hand; no added arms; history and plan hashes; wrong or changed models; a changed price table |
-| X15 | The real client or an arm does not work through the proxy | R1 for every arm and stage (local, not in CI), with the parent and child locks; different tool-search states of baseline and token-sparen fail; record mode accepts unknown typed tools and typed tool-search tools, check mode refuses them, and changed `RunSettings` change the id; record mode works without a stage section, refuses models that are not in `[models]`, and never counts as a pass; each input changes the id, and an old id makes `smoke` and `run` refuse; after `R` is fixed, a restored input works again |
-| X16 | Smoke funds or feeds E4, or an unclean one counts | a separate scope per stage; the attempt limit after each kind of unclean smoke, repeated R1 and crashes; each condition for a clean smoke; each reconciliation checkpoint, later smokes and resumed stages; one correction only, and only after a failure; after a failure, nothing else goes on, under another checkpoint either; a missing or edited smoke file does not change whether it is clean; a failed correction ends the campaign, also after a crash; known and estimated charges apart; no path into ledgers, `power`, the gate or reports |
+| X14 | Money or a model changes the plan | boundaries of pace and cost (`projection + R + M` equal to the cap, and one micro-USD more), the same for the core plan, each optional arm and `stage_fixed`; `power` reruns after each kind of change and combination (R, M, cap, price, policy, model, disk): the same size, no added optional arms, and none if the inputs are identical or only `calibrate`'s time changed; a screening without a preflight of the whole pool is refused; `invalidate` after a harness replacement is refused; a crash between the plan and its anchor gives exactly one anchor; a plan that the cap does not cover cannot be recorded; an incomplete or ungraded screening is refused, while one with a task that failed in every arm is complete; a resume with fewer, more or other arms, or a changed `keys.json`, is refused before and after `power`; a repeated `preflight` is refused after `power`; a crash or refusal before `stage_fixed` leaves no ledger; changed screening data, preflight or pool, and after the first `power` a screening `invalidate`, or a screening `run` or `grade` that would add anything, are refused, while repeats that add nothing succeed; `power`, `invalidate`, `grade`, `calibrate` and `run --plan-only` in parallel with each other or a run, or with a run open; a plan with outdated inputs is refused; a crash between the two `power` files, and one between `stage_fixed` and the ledger with a new authorisation in between, gives the same plan; crashed and repeated attempts count in the projection; the winning competitor without a clean smoke adds no other competitor but still allows `ts-style`; a single grading failure is not settled, and an `ungradable` run is; both sides of the model factor after a price change, also one before the first screening run, with all combinations of long-context tiers; changed sizing code never changes a later result; changes between `stage_fixed` and the first `run_open` count as during the stage; the confirmation policy does not change the screening's id; no cost value can be entered by hand; no added arms; history and plan hashes; wrong or changed models; a changed price table |
+| X15 | The real client or an arm does not work through the proxy | R1 for every arm and stage (local, not in CI), with the parent and child locks; a failed or killed rehearsal, with each stop, used-up cap or leftover container, never affects the next one; repeated rehearsals always get a new, empty run directory; record mode without a stage section has a full set of records; real commands refuse the scope `rehearsal`; `smoke` and `run` refuse if the result of baseline or token-sparen is missing, failed, old or different, also after only one was repeated; record mode accepts unknown typed tools and typed tool-search tools, check mode refuses them, and changed `RunSettings` change the id; record mode works without a stage section, refuses models that are not in `[models]`, and never counts as a pass; each input changes the id, and an old id makes `smoke` and `run` refuse; after `R` is fixed, a restored input works again |
+| X16 | Smoke funds or feeds E4, or an unclean one counts | a separate scope per stage; the attempt limit after each kind of unclean smoke, repeated R1 and crashes; each condition for a clean smoke; each reconciliation checkpoint, later smokes and resumed stages; a `reconcile` while a scheduler waits is refused, and `run_open` also refuses after a failure; `--publish` without a passing checkpoint is refused; one correction only, and only after a failure; after a failure, nothing else goes on, under another checkpoint either; a missing or edited smoke file does not change whether it is clean; the failed record of a correction ends the campaign without another record; known and estimated charges apart; no path into ledgers, `power`, the gate or reports |
 | X17 | The dry run or published data breaks | the dry run and the budget tests pass on Linux, macOS and Windows (CI), and the real state directory is not created; its authorisations cannot reach real state; old `e4.json` documents stay valid; new ones need the new fields; a repeated dry run adds nothing; every check that only a dry run skips is enforced for real workspaces |
 | X19 | The replaced quota behaviour is wrong | the 15-minute wait, the pause after the third rate failure over several keys, the reset and a restart; every new exit code; old ledgers with `quota` records |
 | X18 | The change breaks the pilot or other callers | `tests/bench/test_pilot.py` passes with only its import of the moved constants changed; the pilot's command and container environment stay byte-identical, and its `api-key` tests in other files pass unchanged; the `read_token` test passes unchanged; image and disk calls work without a credential; no E4 command can select `api-key`; grading, preflight and every run block each other on `W/bench.lock`, and `preflight` with the real `LocalSwebench` never waits for itself. E4's own P8 tests change on purpose: the OAuth cases become proxy cases, and `tests/bench/fixtures/e4_snapshot.json` is recaptured once, with only the changes named here |
 
 ## Order of work
 
-1. Cold reviews until there are no blockers, and a self-review. The design decisions are delegated;
-   no approval below for money, keys or signatures is.
-2. An implementation plan in small parts that can be tested on their own. Then, test-first and
-   without a key: the budget journal, proxy, backend and `entry.sh`, outcomes, scheduler and pace,
-   projection, report and docs. The full checks, a drift check and a code review follow.
+1. Twelve cold reviews of this spec and self-reviews (done; see Status). The design decisions are
+   delegated; no approval below for money, keys or signatures is.
+2. One short plan for each part, in this order: budget journal, proxy, backend and `entry.sh`,
+   outcomes, scheduler and pace, projection, rehearsal and smoke, report and docs. Each plan quotes
+   the rules it builds and defines its interfaces. It is reviewed cold until there are no blockers.
+   Only then is the part built, test-first and without a key, followed by the full checks, a drift
+   check and a code review. If a plan finds an error in this spec, the spec is corrected first.
+   Real E4 commands stay blocked, as today, until all parts are done. A last cold review then
+   compares the whole implementation with this spec, before step 5.
 3. Commit the policy's `[models]`. Run `prepare harness` and `prepare dataset`, build `grade-venv`,
-   and then run `preflight --tasks pool`. Build and pin the competitor toolchain and templates, and
-   freeze the screening plugin (M5 Tasks 13 and 14, no key needed). Then record mode, the policy
-   commit, `prepare harness --replace`, and check mode for every screening arm. Every later commit
-   to the harness also needs `--replace`. This takes the account lock and is refused while a run is
-   open or a stage is in progress.
+   and then run `preflight --tasks pool`. Build and pin the competitor toolchain and templates, run
+   `prepare images`, and freeze the screening plugin (M5 Tasks 13 and 14; no API key is needed, but
+   the owner signs the tag). Then record mode, the policy commit, `prepare harness --replace`, and
+   check mode for every screening arm. Every later commit to the harness also needs `--replace`.
+   This takes the account lock and is refused while a run is open or a stage is in progress.
 4. Calibrate the competitors' probes and `TOOL_MARKERS` in a separate change, then repeat check
    mode where an id changed.
 5. Owner: a new key in a dedicated workspace, its settings and provider-side limit, a live price
    check, then `budget init` (nothing before this step needs it) and the `smoke-screening` cap.
    Then the baseline smoke, reconciliation, the other arms and another reconciliation.
 6. Owner: the `screening` cap. Then screening and its reconciliation.
-7. Freeze the release candidate. Replace the harness, run record mode, commit the confirmation
-   policy, replace the harness again, and pass check mode for every arm that `power` may pick (no
-   cost). Owner: the `smoke-confirmation` cap. Smoke and reconcile these arms.
+7. Owner: the signed tag of the release candidate. Freeze it. Replace the harness, run record mode,
+   commit the confirmation policy, replace the harness again, and pass check mode for every arm
+   that `power` may pick (no cost). Owner: the `smoke-confirmation` cap. Smoke and reconcile these
+   arms.
 8. Owner: the `confirmation` cap, with an `R` that the smokes and screening allow. Then `power`, the
    plan and confirmation at its pace. If an input changes before the plan is recorded, repeat what
    depends on it (D7). Reconcile again before the gate.
@@ -1251,3 +1301,28 @@ must be checked again when the policy is committed.
     `freeze`; 12 `MEMORY.md`.
   - **Self-review.** A lost workspace with an open run would have blocked the host for good:
     `--lost-workspace` ends that campaign.
+- **Review 11** (revision 11: 5 blockers, 3 majors, 1 minor). All were accepted, mostly by removing
+  rules:
+  - **Blockers.** 1: row 2 always applies to an internal error. 2 and 5: `end-campaign` needs that
+    no run is open and holds the account lock. `campaign_end` no longer has a run count, and
+    recovery only adds missing records. 3: a new temporary budget for each rehearsed arm, with
+    defined records and checks. 4: `other_campaigns` replaces `abandoned_campaigns`.
+  - **Majors.** 6: the failed record of a correction ends the campaign. 7: no special records for
+    the predictions scan; a hit is a harness error. 8: one cost test.
+  - **Minor.** 9: what the proxy holds back in every kind of response.
+  - **Self-review.** New run directories for each rehearsal, and leftover rehearsal containers are
+    removed first.
+- **Review 12** (revision 12: 1 blocker, 4 majors, 11 minors). All were accepted:
+  - **Blocker.** 1: the spec promised more than its rules. A lost `budget/` cannot be noticed with a
+    new workspace. This is now disclosed, and X8 and the runbook say the same (D5).
+  - **Majors.** 2: recovery gets its identity as an argument, and the rehearsal children get the
+    fake key through a pipe. 3: `reconcile` needs the account lock, and `run_open` checks it too.
+    4: internal errors that a code fix solves end the campaign, and so does a second one for the
+    same key. 5: every use compares the two results.
+  - **Minors.** 6 locks and host check; 7 retired keys in recovery; 8 a list of stops; 9 what a
+    refusal is; 10 failures during the drain; 11 the 503; 12 lock exceptions; 13 real commands; 14
+    checks before publication; 15 images, disk, exit codes and tags; 16 ids.
+  - **Process.** The full reviews kept finding problems in the latest fixes, and the spec has over
+    1,200 lines. From here on, each part's plan is reviewed cold. This keeps the rule that no code
+    is written before a cold review without blockers, but for each part instead of the whole spec.
+    The drafter decided this under the owner's delegation, not the owner.
