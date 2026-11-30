@@ -28,7 +28,7 @@ from bench import quota as qt
 from bench import scheduler as sc
 from bench import tasks as tk
 from bench.patch import PATCH_FILE, write_patch_file
-from bench.streamjson import RateLimit, RunMetrics
+from bench.streamjson import RateLimit, RunMetrics, parse_stream
 
 H = 3600.0
 T0 = 1_000_000.0
@@ -1033,3 +1033,28 @@ def test_confirmation_runs_carry_the_plan_hash(tmp_path: Path) -> None:
         _run(tmp_path, ScriptBackend(), outside, led, account=acct)
     # screening records carry no plan hash
     assert all("plan_sha256" not in r for r in base.records())
+
+
+def e4_end_record(tmp_path: Path) -> dict[str, Any]:
+    """The `end` record of one finished run whose metrics come from a recorded stream."""
+    here = Path(__file__).parent / "fixtures"
+    lines = (here / "stream_success.jsonl").read_text(encoding="utf-8").splitlines()
+    metrics = parse_stream(lines, observed_at=T0)
+
+    def plan(req: bk.RunRequest) -> bk.RunOutcome:
+        state = req.run_dir / "state-out"
+        return bk.RunOutcome(
+            ("ok", "success"), metrics, f"patch {req.key_id}\n", state, 1.5, ["note"]
+        )
+
+    led = _ledger(tmp_path)
+    _run(tmp_path, ScriptBackend(plan), _keys(arms=("a",))[:1], led)
+    (end,) = _ends(led)
+    volatile = ("prev", "sha256", "hash", "seq")  # the ledger's own chain fields, if any
+    return {k: v for k, v in end.items() if k not in volatile}
+
+
+def test_p8_e4_end_record_snapshot(tmp_path: Path) -> None:
+    snapshot = Path(__file__).parent / "fixtures" / "e4_snapshot.json"
+    expected = json.loads(snapshot.read_text(encoding="utf-8"))["end-record"]
+    assert e4_end_record(tmp_path) == expected

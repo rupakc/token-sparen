@@ -40,7 +40,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import time
@@ -67,6 +66,7 @@ from bench.anchors import (
 from bench.arms import load_arms
 from bench.backends import BackendError, DockerBackend, FakeBackend, ImageBackend, RunOutcome
 from bench.backends import RunRequest as _RunRequest
+from bench.credentials import EXIT_USAGE, TOKEN_FILE_ENV, CliError, read_token
 from bench.freeze import FreezeError, FrozenPlugin, FrozenPluginChanged, freeze, verify
 from bench.gate import GateRefused, GateResult
 from bench.gate import gate as run_gate
@@ -113,7 +113,6 @@ from bench.tasks import FAKE_DIR, FAKE_TASKS, PoolError, Task, load_dataset_rows
 
 REPO = Path(__file__).resolve().parent.parent
 OUT_ENV = "TOKEN_SPAREN_BENCH_OUT"
-TOKEN_FILE_ENV = "TOKEN_SPAREN_BENCH_TOKEN_FILE"
 STAGES = ("screening", "confirmation")
 STAGE_TAGS = {"screening": "v0.5.0-screen1", "confirmation": "v1.0.0-rc1"}
 SHUFFLE_SEED = 0  # the seeded block permutation of `bench.scheduler.plan_order`
@@ -129,17 +128,8 @@ DRY_FAILS = frozenset(
     {("concise", "fake__alpha-2"), ("baseline", "fake__beta-1"), ("token-sparen", "fake__beta-2")}
 )
 _FIXED = re.compile(r"^\+.*range\(1, n \+ 1\)", re.M)  # the fake task's fix
-EXIT_USAGE = 2
 EXIT_ANCHORS = 11
 _GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
-
-
-class CliError(Exception):
-    """A refusal: printed as one line on stderr, exit ``code``."""
-
-    def __init__(self, message: str, code: int = EXIT_USAGE) -> None:
-        super().__init__(message)
-        self.code = code
 
 
 # --------------------------------------------------------------------------- files
@@ -180,46 +170,6 @@ _HINTS = {
     "toolchain pins": "build the toolchain first (docs/release/benchmark-runbook.md)",
     "gate result": "run `python -m bench gate` first",
 }
-
-
-# --------------------------------------------------------------------------- token
-
-
-def read_token(path: Path | None) -> str:
-    """The dedicated benchmark OAuth token, from a private file only (``--token-file`` or
-    ``$TOKEN_SPAREN_BENCH_TOKEN_FILE``): owned by the user, mode 0600 (no group or other bits).
-    The token in the environment is refused (it would reach every child process); its value is
-    never printed."""
-    if os.environ.get(TOKEN_ENV):
-        raise CliError(
-            f"{TOKEN_ENV} is set in the environment: unset it and give the token in a 0600 file "
-            f"(--token-file or {TOKEN_FILE_ENV})"
-        )
-    if path is None:
-        env = os.environ.get(TOKEN_FILE_ENV)
-        path = Path(env) if env else None
-    if path is None:
-        raise CliError(f"a real run needs the token file (--token-file or {TOKEN_FILE_ENV})")
-    # one open without following a link, then every check on that descriptor (no TOCTOU)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise CliError("the token file cannot be opened (missing, unreadable or a link)") from exc
-    with os.fdopen(fd, "rb") as fh:
-        st = os.fstat(fh.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise CliError("the token file must be a regular file (not a link)")
-        if os.name == "posix":
-            if st.st_mode & 0o077:
-                raise CliError("the token file must have mode 0600 (no group or other access)")
-            if st.st_uid != os.getuid():
-                raise CliError("the token file must be owned by the current user")
-        raw = fh.read(4096)
-    token = raw.decode("utf-8", errors="replace").strip()
-    if not token or any(c.isspace() for c in token):
-        raise CliError("the token file must hold exactly one token")
-    return token
 
 
 # --------------------------------------------------------------------------- workspace

@@ -258,7 +258,9 @@ def _named(items: object, value_key: str) -> dict[str, str]:
         if isinstance(item, str):
             out[item] = ""
         elif isinstance(item, dict) and isinstance(item.get("name"), str):
-            out[item["name"]] = str(item.get(value_key) or "")
+            name, value = item["name"], str(item.get(value_key) or "")
+            if not (name in out and value == "builtin"):  # never hides another entry
+                out[name] = value
     return out
 
 
@@ -539,7 +541,7 @@ def overhead_from_config_dir(
     messages: dict[tuple[str, str], tuple[str, dict[str, Any], Tokens]] = {}
     for path in _transcripts(config_dir / "projects"):
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
         except OSError:
             continue
         for n, raw in enumerate(lines):

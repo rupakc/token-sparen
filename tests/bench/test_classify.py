@@ -260,3 +260,37 @@ def test_verify_load_flags_foreign_tools_hash_and_unpriced_models() -> None:
     # a model the price table does not know fails the load check (review I4)
     odd = replace(ts, model_usage={"claude-mystery-9": ts.model_usage["claude-sonnet-4-6"]})
     assert any("price" in p for p in cl.verify_load(odd, _arm("token-sparen"), "ab" * 32))
+
+
+def test_verify_load_accepts_only_the_hosts_builtin_plugins() -> None:
+    # as Claude Code 2.1.332 reports them in every run
+    builtin = {
+        "name": "cc-plugin-privacy",
+        "path": "builtin",
+        "source": "cc-plugin-privacy@builtin",
+    }
+    assert cl.verify_load(_init(plugins=[builtin]), _arm("baseline"), None) == []
+    for path in ("/x/builtin", "/home/bench/.claude/plugins/p", ""):
+        other = _init(plugins=[{**builtin, "path": path}])
+        assert any("unexpected" in p for p in cl.verify_load(other, _arm("baseline"), None)), path
+    # a tool under test is never excused as a built-in
+    for name in ("token-sparen", "caveman", "context-mode", "tokeneconomizer"):
+        tool = _init(plugins=[{"name": name, "path": "builtin"}])
+        assert any("unexpected" in p for p in cl.verify_load(tool, _arm("baseline"), None)), name
+    moved = _init(plugins=[{"name": "token-sparen", "path": "builtin"}])
+    problems = cl.verify_load(moved, _arm("token-sparen"), "ab" * 32)
+    assert any("not the frozen mount" in p for p in problems)
+
+
+@pytest.mark.parametrize("order", [0, 1])
+@pytest.mark.parametrize("second", ["evil", "evil@builtin"])
+def test_verify_load_a_builtin_never_hides_another_plugin(order: int, second: str) -> None:
+    pair = [{"name": "evil", "path": "/x"}, {"name": second, "path": "builtin"}]
+    loaded = _init(plugins=pair if order == 0 else pair[::-1])
+    assert any("unexpected" in p for p in cl.verify_load(loaded, _arm("baseline"), None))
+
+
+def test_verify_load_tool_names_ignore_case() -> None:
+    for name in ("Caveman", "TOKEN-SPAREN", "Context-Mode"):
+        tool = _init(plugins=[{"name": name, "path": "builtin"}])
+        assert any("unexpected" in p for p in cl.verify_load(tool, _arm("baseline"), None)), name

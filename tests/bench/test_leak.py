@@ -156,3 +156,12 @@ def test_scan_never_prints_the_token(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert TOKEN not in out.out + out.err
     record = (tmp_path / leak.QUARANTINE_MARKER).read_text(encoding="utf-8")
     assert TOKEN not in record and "[REDACTED]" in record
+
+
+def test_p8_scan_patterns_have_no_api_key_rule(tmp_path: Path) -> None:
+    # the pilot passes its exact key; another API key is not an E4 hit (unchanged)
+    key = "sk-ant-api03-" + "Z" * 40
+    (tmp_path / "out.txt").write_text(key, encoding="utf-8")
+    assert leak.scan_for_token([tmp_path], TOKEN) == []
+    assert leak.scan_for_token([tmp_path], "") == []
+    assert leak.scan_for_token([tmp_path], key) == [tmp_path / "out.txt"]

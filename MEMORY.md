@@ -1913,3 +1913,34 @@ and the two new issues they found.
   `logs/` (nothing else enumerates it; uninstall removes the state root). The normalised plugin
   hash is byte-exact outside the version: a whitespace-only `plugin.json` edit or another
   `core.autocrlf` checkout now changes it (stricter, intended).
+- 2026-11-30 API-key pilot (`python -m bench.pilot`, plan `2026-11-30-e4-api-key-pilot.md`, owner
+  decisions there): a standalone cost probe outside E4; it loads no scheduler, ledger, quota,
+  grading, gate or report module, and its numbers support no claim. Constants are in code only.
+  State sits under the password database's home, never `$HOME`. The commitment is synced
+  (`F_FULLFSYNC` on macOS) before the container starts. One atomic result carries the verdict, and
+  a missing or invalid one blocks for good (no STOP file). Stricter than the plan's list where it
+  says "only if": any `error_max_budget_usd` run must be a clean budget end whatever `classify`
+  says (a timeout wins there: P11); attempt and result files must be a clean prefix; results are
+  bound to the plan's sha256; the pilot scans the run directory itself (the backend skips its scan
+  when it raises), and a result that would hold the key after JSON decoding is replaced and the
+  run quarantined. Every command, `status` included, takes the runner lock.
+- 2026-11-30 shared bench changes for the pilot: `DockerBackend(credential="api-key")` reads the
+  key only from the mapping passed in; `TSB_CREDENTIAL` and `--max-budget-usd` exist only when
+  asked for; `freeze(exact_commit=True)` takes a full commit id (tag rule and `dry_run` unchanged);
+  `read_token` and `CliError` moved to `bench/credentials.py`. E4's argv, container and agent
+  environments and an `end` record are pinned by `tests/bench/fixtures/e4_snapshot.json`, captured
+  before the change.
+- 2026-11-30 offline rehearsal (fake key, no network, real containers; pilot plan D6). Owner: the
+  subprocess env scrub is off for the API-key pilot only. On Linux it needs bubblewrap, which
+  cannot run under the harness's container restrictions (nor with seccomp off). **E4 blocker:
+  every E4 run keeps the scrub on, so none can start with the tested Claude Code versions until
+  this is resolved.** Calibrated from real streams (M5 Task 13): host plugins with the path
+  `builtin` are not load problems (a tool under test is never excused); the token-sparen probe
+  accepts an ok hook without a `command` together with this session's state file. Before E4: the
+  competitors' probes and the `TOOL_MARKERS` hook check need the same calibration.
+- 2026-11-30 pilot drift check and code review (plan D7). Pilot: macOS only (native Linux Docker
+  leaves root-owned outputs); `scanned` in each result, and outputs never scanned after their
+  container was gone are quarantined without the key; kept stop reasons; paths Docker cannot mount
+  are refused before the commitment. Shared with E4: a built-in plugin never hides another entry,
+  tool names ignore case, the token-sparen fallback needs clean, unnamed startup hooks, and
+  stream records are split only at newlines (raw U+0085/U+2028/U+2029 could lose a run's result).

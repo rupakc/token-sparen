@@ -23,6 +23,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+API_KEY_ENV = "ANTHROPIC_API_KEY"  # the pilot only (`bench.pilot`)
 PATTERN = re.compile(rb"sk-ant-oat[0-9A-Za-z_-]{8,}")
 OAT_PREFIX = b"sk-ant-oat"
 QUARANTINE_MARKER = "quarantined.json"

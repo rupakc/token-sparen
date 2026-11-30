@@ -134,3 +134,66 @@ def test_is_live_and_copy_out_paths() -> None:
     # the backend must copy these out of the container whatever the arm's state_paths
     assert lv.LIVENESS_PATHS["token_sparen"] == (".token-sparen",)
     assert lv.LIVENESS_PATHS["headroom"] == (".headroom/logs",)
+
+
+def _real_hook(name: str, event: str, code: int = 0) -> dict[str, Any]:
+    """A hook record as Claude Code 2.1.332 writes it: no ``command`` field."""
+    return {
+        "type": "system",
+        "subtype": "hook_response",
+        "hook_id": "h1",
+        "hook_name": name,
+        "hook_event": event,
+        "output": "{}\n",
+        "stderr": "",
+        "exit_code": code,
+        "outcome": "success" if code == 0 else "error",
+        "session_id": SID,
+        "uuid": "u1",
+    }
+
+
+def test_token_sparen_live_when_the_host_reports_no_hook_command(tmp_path: Path) -> None:
+    probe = lv.LIVENESS["token_sparen"]
+    for hook in (
+        _real_hook("SessionStart:startup", "SessionStart"),
+        _real_hook("UserPromptSubmit", "UserPromptSubmit"),
+    ):
+        home = tmp_path / hook["hook_event"]
+        home.mkdir()
+        assert not probe(_metrics(hook), home)  # a hook alone proves nothing
+        _session_file(home, "someone-else")
+        assert not probe(_metrics(hook), home)
+        (home / ".token-sparen/projects" / ("0" * 16) / "sessions" / f"{SID}.json").write_text("{}")
+        assert probe(_metrics(hook), home)
+        failed = _real_hook(hook["hook_name"], hook["hook_event"], 1)
+        assert not probe(_metrics(failed), home)
+        assert not probe(_metrics(), home)  # the session file alone proves nothing
+        # a reported command must still be token-sparen's
+        assert not probe(_metrics(_hook("SessionStart", "true")), home)
+        # every other tool's probe still needs its own command
+        for kind in ("rtk", "context_mode", "tokeneconomizer", "caveman"):
+            assert not lv.LIVENESS[kind](_metrics(hook), home), kind
+
+
+def test_token_sparen_fallback_needs_clean_unnamed_startup_hooks(tmp_path: Path) -> None:
+    probe = lv.LIVENESS["token_sparen"]
+    home = tmp_path / "home"
+    home.mkdir()
+    _session_file(home)
+    start = _real_hook("SessionStart:startup", "SessionStart")
+    prompt = _real_hook("UserPromptSubmit", "UserPromptSubmit")
+    assert probe(_metrics(start, prompt), home)
+    # another plugin's success never covers a failed startup hook
+    for failed in (
+        _real_hook("SessionStart:startup", "SessionStart", 1),
+        _real_hook("UserPromptSubmit", "UserPromptSubmit", 1),
+    ):
+        assert not probe(_metrics(start, prompt, failed), home)
+    # one named command means the host reports commands: the fallback is off
+    named = _hook("SessionStart", TS_CMD.format("SessionStart"), "error", 1)
+    assert not probe(_metrics(start, named), home)
+    # a late hook that failed (a cancelled SessionEnd) does not undo a clean start
+    assert probe(_metrics(start, _real_hook("SessionEnd", "SessionEnd", 1)), home)
+    # only startup hooks count as proof
+    assert not probe(_metrics(_real_hook("PostToolUse:Bash", "PostToolUse")), home)

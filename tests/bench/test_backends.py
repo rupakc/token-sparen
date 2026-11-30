@@ -781,3 +781,191 @@ def test_entry_script_success_and_symlinked_state_path(tmp_path: Path) -> None:
     assert doc == {"agent_exit": 0, "timed_out": False, "patch_exit": 0}
     assert not (out / "state-out" / ".token-sparen").exists()
     assert (out / "stream.jsonl").read_text(encoding="utf-8").count('"type"') >= 3
+
+
+# --- E4 snapshots: the API-key pilot must not change them (pilot plan P8) ------------------
+# `fixtures/e4_snapshot.json` was captured from the code before the pilot existed.
+
+SNAPSHOT = Path(__file__).parent / "fixtures" / "e4_snapshot.json"
+ENV_MARKS = {"ANTHROPIC_API_KEY": "stray-key", "ANTHROPIC_AUTH_TOKEN": "stray-auth"}
+
+
+def e4_docker_snapshot(tmp_path: Path, frozen: fz.FrozenPlugin, arm: str) -> dict[str, Any]:
+    docker = FakeDocker(container=_container_success)
+    req = _req(tmp_path, arm, frozen=frozen)
+    _docker(tmp_path, docker).run(req)
+    argv, client_env, timeout = docker.run_call()
+    secret = dict(_mounts(argv))[bk.SECRET_MOUNT].removesuffix(":ro")
+    places = {
+        secret: "<SECRET>",
+        str(frozen.path): "<PLUGIN>",
+        str(tmp_path): "<TMP>",
+        str(bk.BENCH_DIR): "<BENCH>",
+        bk.prompt_text(req.problem_statement): "<PROMPT>",
+    }
+
+    def clean(text: str) -> str:
+        for real, mark in places.items():
+            text = text.replace(real, mark)
+        return text
+
+    names = {argv[i + 1] for i, a in enumerate(argv) if a == "-e"}
+    return {
+        "argv": [clean(a) for a in argv],
+        "client_env": {k: v for k, v in client_env.items() if k in names},
+        "container_env": bk.container_env(req),
+        "extra_client_keys": sorted(set(client_env) - names - set(bk.CLIENT_ENV_KEYS)),
+        "timeout": timeout,
+    }
+
+
+def agent_env(env: Mapping[str, str], tmp_path: Path) -> dict[str, str]:
+    """The environment the agent command gets from `entry.sh` (paths made stable)."""
+    dump = tmp_path / "agent-env"
+    claude = Path(env["TSB_BIN"]) / "claude"
+    claude.write_text(f'#!/bin/sh\n/usr/bin/env > "{dump}"\n', encoding="utf-8")
+    assert _entry(env, "claude", "-p", "fix") == 0
+    out: dict[str, str] = {}
+    places = {
+        str(tmp_path.resolve()): "<TMP>",
+        str(tmp_path): "<TMP>",
+        sys.executable: "<PY>",
+        str(bk.BENCH_DIR): "<BENCH>",
+    }
+    key = ""
+    for line in dump.read_text(encoding="utf-8").splitlines():
+        for real, mark in places.items():
+            line = line.replace(real, mark)
+        name, sep, value = line.partition("=")
+        if sep and name.replace("_", "x").isalnum():
+            key = name
+            out[key] = value
+        else:  # a further line of a newline-separated value
+            out[key] += "\n" + line
+    return {k: v for k, v in out.items() if k not in ("PWD", "OLDPWD", "SHLVL", "_")}
+
+
+@POSIX
+@pytest.mark.parametrize("arm", ["baseline", "token-sparen"])
+def test_p8_e4_argv_and_container_env_snapshot(
+    tmp_path: Path, frozen: fz.FrozenPlugin, arm: str
+) -> None:
+    expected = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+    assert e4_docker_snapshot(tmp_path, frozen, arm) == expected[f"docker-{arm}"]
+
+
+@POSIX
+@pytest.mark.parametrize("token", [True, False])
+def test_p8_e4_agent_env_snapshot(tmp_path: Path, token: bool) -> None:
+    expected = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+    env, _ = _entry_env(tmp_path, "success", 0)
+    env |= ENV_MARKS | {"CLAUDE_CODE_OAUTH_TOKEN": "stray-oauth"}
+    if not token:
+        Path(env["TSB_TOKEN_FILE"]).unlink()
+    assert agent_env(env, tmp_path) == expected["agent-env-token" if token else "agent-env-none"]
+
+
+# --- the pilot's API key credential (pilot plan D3; P6) -----------------------------------
+
+API_KEY = "sk-ant-api03-" + "Z" * 40
+
+
+def _api_backend(
+    tmp_path: Path, docker: FakeDocker, environ: Mapping[str, str] | None
+) -> bk.DockerBackend:
+    base = _docker(tmp_path, docker)
+    return bk.DockerBackend(
+        base.toolchain, base.templates, runner=docker, environ=environ, credential="api-key"
+    )
+
+
+def test_p6_backend_api_key_reaches_only_the_secret_file(tmp_path: Path) -> None:
+    docker = FakeDocker(container=_container_success)
+    environ = _env_base() | {"ANTHROPIC_API_KEY": API_KEY}
+    _api_backend(tmp_path, docker, environ).run(_req(tmp_path))
+    argv, env, _ = docker.run_call()
+    assert docker.secret_seen is not None and docker.secret_seen[0] == API_KEY
+    if os.name == "posix":
+        assert docker.secret_seen[1] == 0o400
+    names = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
+    assert "TSB_CREDENTIAL" in names and env["TSB_CREDENTIAL"] == "api-key"
+    assert lk.API_KEY_ENV not in env and lk.TOKEN_ENV not in env
+    for call_argv, call_env, _ in docker.calls:
+        assert not any(API_KEY in a or SECRET in a for a in call_argv)
+        assert not any(API_KEY in v or SECRET in v for v in call_env.values())
+
+
+def test_p8_the_env_scrub_is_off_for_the_api_key_only(tmp_path: Path) -> None:
+    # owner decision 2026-11-30: pilot only; every E4 run keeps the scrub
+    name = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"
+    docker = FakeDocker(container=_container_success)
+    _api_backend(tmp_path, docker, _env_base() | {"ANTHROPIC_API_KEY": API_KEY}).run(_req(tmp_path))
+    argv, env, _ = docker.run_call()
+    assert env[name] == "0" and argv.count(name) == 1
+    assert bk.fixed_env(80)[name] == "1"
+    assert bk.container_env(_req(tmp_path))[name] == "1"
+
+
+@pytest.mark.parametrize("environ", [None, {}, {"ANTHROPIC_API_KEY": ""}, {"X": "y"}])
+def test_p6_backend_refuses_a_missing_api_key_before_anything_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, environ: Mapping[str, str] | None
+) -> None:
+    # never from the process environment, even when no mapping is given
+    monkeypatch.setenv("ANTHROPIC_API_KEY", API_KEY)
+    docker = FakeDocker(container=_container_success)
+    req = _req(tmp_path)
+    with pytest.raises(bk.BackendError, match="ANTHROPIC_API_KEY"):
+        _api_backend(tmp_path, docker, environ).run(req)
+    assert docker.calls == [] and not req.run_dir.exists()
+
+
+def test_p6_backend_refuses_an_unknown_credential(tmp_path: Path) -> None:
+    with pytest.raises(bk.BackendError, match="credential"):
+        bk.DockerBackend(tmp_path, tmp_path, credential="other")  # type: ignore[arg-type]
+
+
+def test_max_budget_is_optional_and_exact(tmp_path: Path) -> None:
+    req = _req(tmp_path)
+    plain = bk.build_claude_argv(req, mcp_path="/m.json")
+    assert "--max-budget-usd" not in plain
+    capped = bk.build_claude_argv(replace(req, max_budget_usd=2.0), mcp_path="/m.json")
+    assert capped == [*plain, "--max-budget-usd", "2.00"]
+
+
+@POSIX
+def test_p6_entry_api_key_sets_only_the_api_key_on_the_agent(tmp_path: Path) -> None:
+    env, out = _entry_env(tmp_path, "success", 0)
+    Path(env["TSB_TOKEN_FILE"]).chmod(0o600)
+    Path(env["TSB_TOKEN_FILE"]).write_text(API_KEY, encoding="utf-8")
+    env |= ENV_MARKS | {"CLAUDE_CODE_OAUTH_TOKEN": "stray-oauth", "TSB_CREDENTIAL": "api-key"}
+    # the patch step runs after the agent: it must not see the key
+    probe, seen = tmp_path / "probe.sh", tmp_path / "probe-env"
+    probe.write_text(f'#!/bin/sh\n/usr/bin/env > "{seen}"\n', encoding="utf-8")
+    probe.chmod(0o755)
+    env["TSB_PYTHON"] = str(probe)
+    got = agent_env(env, tmp_path)
+    assert got["ANTHROPIC_API_KEY"] == API_KEY
+    assert "ANTHROPIC_AUTH_TOKEN" not in got and "CLAUDE_CODE_OAUTH_TOKEN" not in got
+    after = seen.read_text(encoding="utf-8")
+    assert API_KEY not in after and "stray-" not in after
+    assert lk.scan_for_token([out], API_KEY) == []
+
+
+@POSIX
+@pytest.mark.parametrize("case", ["missing", "empty", "newline", "unreadable", "other", "blank"])
+def test_p6_entry_aborts_before_the_agent(tmp_path: Path, case: str) -> None:
+    env, out = _entry_env(tmp_path, "success", 0)
+    token = Path(env["TSB_TOKEN_FILE"])
+    token.chmod(0o600)
+    env["TSB_CREDENTIAL"] = {"other": "oauth", "blank": ""}.get(case, "api-key")
+    if case == "missing":
+        token.unlink()
+    elif case in ("empty", "newline"):
+        token.write_text("" if case == "empty" else "\n", encoding="utf-8")
+    elif case == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads unreadable files")
+        token.chmod(0)
+    assert _entry(env, "claude", "-p", "fix", "--model", MODEL) == 4
+    assert not (out / "exit.json").exists() and not (out / "stream.jsonl").exists()
+    assert not (tmp_path / "ctr" / "agent-token-seen").exists()

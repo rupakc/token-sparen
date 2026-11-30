@@ -20,7 +20,9 @@
 #
 # Inputs come from the environment (passed by name by the host): TSB_TIMEOUT_S,
 # TSB_PATCH_TIMEOUT_S, TSB_BASE_COMMIT, TSB_PATCH_EXCLUDES and TSB_STATE_PATHS
-# (newline-separated, relative to HOME). The other TSB_* variables exist for the host-side
+# (newline-separated, relative to HOME). TSB_CREDENTIAL=api-key (the standalone pilot, never
+# E4): the mounted secret is an API key, set as ANTHROPIC_API_KEY on the agent command only; any
+# other value aborts before the agent starts. The other TSB_* variables exist for the host-side
 # tests only; in a container the defaults below are the mounts made by bench/backends.py.
 set -u
 
@@ -42,6 +44,12 @@ fail() {
 }
 
 unset CLAUDE_CODE_OAUTH_TOKEN
+# the standalone API-key pilot only: from here on "set" means "api-key" (no shell variable of our
+# own: one could shadow, and so change, a variable the image exports to the agent)
+if [ -n "${TSB_CREDENTIAL+set}" ]; then
+    [ "$TSB_CREDENTIAL" = api-key ] || fail "unknown TSB_CREDENTIAL"
+    unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+fi
 umask 077
 mkdir -p "$BENCH_HOME" || fail "cannot create HOME"
 HOME=$(cd "$BENCH_HOME" && pwd -P) || fail "cannot resolve HOME"
@@ -67,11 +75,17 @@ tok=
 if [ -f "$TOKEN_FILE" ]; then
     tok=$(cat "$TOKEN_FILE") || fail "token file unreadable"
 fi
+if [ -n "${TSB_CREDENTIAL+set}" ] && [ -z "$tok" ]; then
+    fail "api-key: the secret file is missing or empty"
+fi
 
 start=$(date +%s)
 (
     cd "$TESTBED" || exit 125
-    if [ -n "$tok" ]; then
+    if [ -n "${TSB_CREDENTIAL+set}" ]; then
+        ANTHROPIC_API_KEY=$tok timeout --signal=TERM --kill-after=30 "$TSB_TIMEOUT_S" "$@" \
+            >"$OUT/stream.jsonl" 2>"$OUT/stderr.txt" </dev/null
+    elif [ -n "$tok" ]; then
         CLAUDE_CODE_OAUTH_TOKEN=$tok timeout --signal=TERM --kill-after=30 "$TSB_TIMEOUT_S" "$@" \
             >"$OUT/stream.jsonl" 2>"$OUT/stderr.txt" </dev/null
     else

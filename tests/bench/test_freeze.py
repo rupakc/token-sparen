@@ -310,3 +310,19 @@ def test_wheel_has_no_bench() -> None:
     assert "forbidden_entries(names)" in (root / "scripts" / "check_wheel.py").read_text(
         encoding="utf-8"
     )
+
+
+def test_freeze_exact_commit_mode(repo: Path, tmp_path: Path) -> None:
+    head = _git(repo, "rev-parse", "HEAD")
+    frozen = fz.freeze(repo, head, tmp_path / "ok", exact_commit=True)
+    assert frozen.commit == frozen.ref == head and frozen.plugin_hash == plugin_hash(repo)
+    fz.verify(frozen)
+    tag_object = _git(repo, "rev-parse", "v1.0.0-rc1")  # an annotated tag is not the commit
+    for i, ref in enumerate(("HEAD", "main", "v1.0.0-rc1", head[:12], head.upper(), tag_object)):
+        with pytest.raises(fz.FreezeError):
+            fz.freeze(repo, ref, tmp_path / f"refused-{i}", exact_commit=True)
+        assert not (tmp_path / f"refused-{i}").exists()
+    with pytest.raises(fz.FreezeError, match="not both"):
+        fz.freeze(repo, head, tmp_path / "both", exact_commit=True, dry_run=True)
+    with pytest.raises(fz.FreezeError, match="not a tag"):  # the tag rule is unchanged
+        fz.freeze(repo, head, tmp_path / "tag-rule")

@@ -38,6 +38,17 @@ def _matches(h: HookEvent, needle: str, event: str | None) -> bool:
     return h.ok and needle in h.command.lower() and (event is None or h.event == event)
 
 
+def _ran_unnamed(m: RunMetrics) -> bool:
+    """An ok hook whose record names no command (Claude Code 2.1.332): the parser then falls
+    back to the hook name (``SessionStart:startup``). Only for a probe with its own state proof,
+    only when no hook names a command, and only when every startup hook succeeded, so another
+    plugin's success never covers a failed one."""
+    if any(h.command.split(":", 1)[0] != h.event for h in m.hook_events):
+        return False
+    startup = [h for h in m.hook_events if h.event in ("SessionStart", "UserPromptSubmit")]
+    return bool(startup) and all(h.ok for h in startup)
+
+
 def _real_dir(home: Path, rel: str) -> Path | None:
     """``home/rel`` if every component from ``home`` down is a real directory (no link)."""
     node = home
@@ -57,7 +68,7 @@ def _none(m: RunMetrics, home: Path) -> bool:
 
 
 def _token_sparen(m: RunMetrics, home: Path) -> bool:
-    if not m.session_id or not _ok_hook(m, "token-sparen"):
+    if not m.session_id or not (_ok_hook(m, "token-sparen") or _ran_unnamed(m)):
         return False
     projects = _real_dir(home, ".token-sparen/projects")
     if projects is None:

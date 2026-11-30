@@ -18,6 +18,9 @@ SWE-bench image, one container at a time (4 GB / 4 CPU / 4096 pids caps on the 8
   argv, no ``docker inspect`` output and not in PID 1's environment (same-uid processes in the
   container can still read the agent's environment: the dedicated revocable token is the
   mitigation, the subprocess scrub is not a barrier);
+* ``credential="api-key"`` (the standalone pilot, never E4) mounts ``ANTHROPIC_API_KEY`` from the
+  caller's private mapping the same way and passes ``TSB_CREDENTIAL`` so `entry.sh` sets that
+  variable, and no other credential, on the agent command;
 * `entry.sh` builds a container-local ``HOME=/home/bench`` from template + state, runs the
   agent under coreutils ``timeout --signal=TERM --kill-after=30 <timeout_s>`` (ruling M5-N1:
   the agent timeout is enforced inside the container), then always extracts the patch and copies
@@ -52,13 +55,13 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from bench.arms import Arm, StateError, _copy_tree, _lstat_chain
 from bench.classify import FROZEN_MOUNT, RunStatus, classify, verify_load
 from bench.freeze import FrozenPlugin, verify
 from bench.isolation import isolated_env, make_isolated_dirs
-from bench.leak import TOKEN_ENV, quarantine, scan_for_token, token_from_env
+from bench.leak import API_KEY_ENV, TOKEN_ENV, quarantine, scan_for_token, token_from_env
 from bench.liveness import LIVENESS_PATHS, is_live
 from bench.patch import PATCH_FILE, PatchError, extract_patch, git_runner, write_patch_file
 from bench.streamjson import RunMetrics, parse_stream, with_overhead
@@ -106,6 +109,12 @@ CLIENT_ENV_KEYS = (
 # what the fake agent process may inherit from the host (it needs nothing else)
 _FAKE_BASE_KEYS = ("PATH", "SYSTEMROOT")
 
+Credential = Literal["oauth", "api-key"]
+CREDENTIAL_ENV = "TSB_CREDENTIAL"  # passed to the container only for "api-key"
+# On Linux the scrub needs bubblewrap, which cannot run under the container's restrictions.
+# Owner decision 2026-11-30: off for the API-key pilot only (the agent's commands see the key).
+API_KEY_ENV_OVERRIDES = {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0"}
+
 Runner = Callable[[list[str], Mapping[str, str], float | None], "subprocess.CompletedProcess[str]"]
 
 
@@ -129,6 +138,7 @@ class RunRequest:
     attempt: int
     campaign: str = "dry"  # container label and key (Task 7 `RunKey.campaign`)
     problem_statement: str = ""  # appended to `bench/prompt.md`
+    max_budget_usd: float | None = None  # `--max-budget-usd` (the pilot only)
 
     @property
     def key_id(self) -> str:
@@ -213,6 +223,8 @@ def build_claude_argv(req: RunRequest, *, mcp_path: str) -> list[str]:
         argv += ["--plugin-dir", FROZEN_MOUNT]
     if arm.append_system_prompt is not None:
         argv += ["--append-system-prompt", arm.append_system_prompt]
+    if req.max_budget_usd is not None:
+        argv += ["--max-budget-usd", f"{req.max_budget_usd:.2f}"]
     return argv
 
 
@@ -384,7 +396,8 @@ def collect_outcome(
         return RunOutcome(bad, None, "", None, wall_s, notes)
     m: RunMetrics | None = None
     if stream_data is not None:
-        lines = stream_data.decode("utf-8", "replace").splitlines()
+        # not splitlines(): JSON strings may hold raw U+0085, U+2028 and U+2029
+        lines = stream_data.decode("utf-8", "replace").split("\n")
         m = parse_stream(lines, observed_at=started)
     state_dir = run_dir / "state-out"
     finished = exit_doc is not None and state_dir.is_dir()
@@ -620,7 +633,13 @@ class DockerBackend:
         disk_path: Path | None = None,
         networks: Mapping[str, str] | None = None,
         secret_root: Path | None = None,
+        credential: Credential = "oauth",
     ) -> None:
+        if credential not in ("oauth", "api-key"):
+            raise BackendError(f"unknown credential kind {credential!r}")
+        self.credential: Credential = credential
+        # never from os.environ: only the mapping the caller passed in
+        self._api_key = (environ or {}).get(API_KEY_ENV, "") if credential == "api-key" else ""
         self.toolchain, self.templates = toolchain, templates
         self.memory, self.cpus = memory, cpus
         self._runner: Runner = runner or _subprocess_runner
@@ -726,6 +745,8 @@ class DockerBackend:
         return argv + build_claude_argv(req, mcp_path=CONTAINER_MCP)
 
     def run(self, req: RunRequest) -> RunOutcome:
+        if self.credential == "api-key" and not self._api_key:
+            raise BackendError(f"no {API_KEY_ENV} in the private environment mapping")
         refused = _missing_plugin(req)
         if refused is not None:
             return refused
@@ -736,8 +757,12 @@ class DockerBackend:
         if self._ids("ps", "-q", "--filter", "label=tsb.campaign"):
             raise BackendError("another bench container is running (one container at a time)")
         _prepare_run_dir(req.run_dir)
-        token = token_from_env(self._environ)
         env = container_env(req)
+        if self.credential == "api-key":
+            token = self._api_key
+            env |= {CREDENTIAL_ENV: self.credential, **API_KEY_ENV_OVERRIDES}
+        else:
+            token = token_from_env(self._environ)
         secret = _write_secret(self.secret_root, token) if token else None
         try:
             argv = self.run_argv(req, name, env, secret)

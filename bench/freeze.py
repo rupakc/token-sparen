@@ -11,6 +11,7 @@ or 0555 when committed as 100755; dirs 0555) and records its commit and `plugin_
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -23,6 +24,7 @@ from scripts.plugin_hash import MANIFEST, PLUGIN_PATHS, plugin_files, plugin_has
 FILE_MODE = 0o444
 EXEC_MODE = 0o555  # files committed as 100755 keep their exec bit
 DIR_MODE = 0o555
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 _GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
 
@@ -155,18 +157,30 @@ def _make_read_only(root: Path, executable: set[str], *, include_root: bool) -> 
         os.chmod(root, DIR_MODE)
 
 
-def freeze(repo: Path, ref: str, dest: Path, *, dry_run: bool = False) -> FrozenPlugin:
+def freeze(
+    repo: Path, ref: str, dest: Path, *, dry_run: bool = False, exact_commit: bool = False
+) -> FrozenPlugin:
     """Export the plugin content of ``ref`` into the new directory ``dest``, read-only.
 
     A real stage freezes a plain tag name only (``v1.0.0-rc1`` or ``refs/tags/v1.0.0-rc1``);
     ``dry_run=True`` accepts any committed ref (tests, CI dry runs). The export is of the
     committed ref, never of uncommitted working-tree edits, and holds the blobs byte for byte
     as stored (the hash of a commit does not depend on the OS or on git's checkout settings).
+
+    ``exact_commit=True`` (the API-key pilot, never a stage) takes exactly the full 40-hex id of
+    a commit: no tag, branch, abbreviation or tag object. Where that commit may come from is the
+    caller's check.
     """
+    if exact_commit and dry_run:
+        raise FreezeError("exact_commit or dry_run, not both")
+    if exact_commit and not _FULL_SHA.fullmatch(ref):
+        raise FreezeError("exact_commit needs a full 40-hex commit id")
     if dest.exists():
         raise FreezeError(f"destination exists: {dest}")
     commit = _resolve_commit(repo, ref)
-    if not dry_run and not _is_tag_of(repo, ref, commit):
+    if exact_commit and commit != ref:
+        raise FreezeError(f"{ref!r} is not a commit id")
+    if not dry_run and not exact_commit and not _is_tag_of(repo, ref, commit):
         raise FreezeError(f"ref {ref!r} is not a tag; only tagged commits are frozen for a stage")
     dest.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{dest.name}.", dir=dest.parent))

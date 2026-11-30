@@ -155,6 +155,13 @@ def _base(name: str) -> str:
     return name.split("@", 1)[0]
 
 
+def _host_builtin(name: str, path: str | None) -> bool:
+    """A plugin that ships inside Claude Code itself (2.1.332 reports its path as ``builtin`` in
+    every run), never one of the tools under test."""
+    tools = {TOKEN_SPAREN_PLUGIN, *TOOL_MARKERS, *(k.replace("_", "-") for k in TOOL_MARKERS)}
+    return path == "builtin" and name.lower() not in tools
+
+
 def expected_plugins(arm: Arm) -> set[str]:
     """Plugin names the arm must load: the frozen token-sparen plugin, or the plugins its
     ``install`` lines add (``claude plugin install <name>@<marketplace>``)."""
@@ -179,11 +186,15 @@ def verify_load(
     if not m.has_init:
         return ["no system/init event"]
     want = expected_plugins(arm)
-    loaded = {_base(name): path for name, path in m.plugins.items()}
+    loaded: dict[str, str] = {}
+    for full, where_from in m.plugins.items():
+        if not (_base(full) in loaded and where_from == "builtin"):  # never hides another entry
+            loaded[_base(full)] = where_from
     for name in sorted(want - set(loaded)):
         problems.append(f"expected plugin {name} not loaded")
     for name in sorted(set(loaded) - want):
-        problems.append(f"unexpected plugin {name} loaded")
+        if not _host_builtin(name, loaded[name]):
+            problems.append(f"unexpected plugin {name} loaded")
     if arm.uses_frozen_plugin:
         if frozen_hash is None:
             problems.append("frozen-plugin arm without a recorded plugin hash")

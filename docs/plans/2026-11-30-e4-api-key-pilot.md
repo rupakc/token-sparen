@@ -1,8 +1,9 @@
 # E4 API-key pilot: a standalone, capped cost probe
 
-Status: revision 4, ready to implement (after cold reviews 1-3). The E4 scheduler, stages, ledgers, quota
+Status: revision 6, implemented (after cold reviews 1-3, an offline rehearsal, a drift check and
+a code review: D6 and D7 override earlier text). The E4 scheduler, stages, ledgers, quota
 journal, power step, anchors, gate and reports (`2026-11-27-token-sparen-m5.md`) are **not used
-and not changed**. The pilot is not a stage.
+and not changed**, apart from the shared fixes in D6 and D7. The pilot is not a stage.
 
 ## Owner decisions (2026-11-30)
 
@@ -148,6 +149,60 @@ and not changed**. The pilot is not a stage.
    screening and confirmation that states its uncertainty (8 runs, 4 tasks). Then the cleanup
    the owner asked for.
 
+### D6. Findings of the offline rehearsal (revision 5)
+Both arms ran through the real `DockerBackend` and `entry.sh`, with a fake key, `--network none`
+and Claude Code 2.1.332. The stream confirmed that `apiKeySource` is `ANTHROPIC_API_KEY`. The
+rehearsal found three problems the fake-Docker tests could not show:
+
+1. **Env scrub.** On Linux, `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` makes Claude Code refuse to
+   start without bubblewrap (2.1.300, 2.1.310, 2.1.330 and 2.1.332 all do). Bubblewrap could
+   not create its namespaces under the harness's container restrictions, nor with Docker's
+   seccomp filter off. **Owner decision (2026-11-30): the scrub is off for the pilot only.** The
+   agent's commands then have the key in their environment, and the containers have network
+   access. The leak scan covers only the saved run outputs; it cannot detect or undo a key sent
+   elsewhere. The owner is asked to set a provider-side limit before `smoke` and to revoke the
+   key right after the pilot. Only `credential="api-key"` sets it to `0`; every E4 run keeps `1`.
+   **So E4 cannot start with this Claude Code version until this is resolved separately.**
+2. **Built-in plugins.** Every run lists `cc-plugin-*` plugins with the path `builtin`.
+   `verify_load` now accepts a plugin with exactly that path unless its name is one of the tools
+   under test. Every other unexpected plugin is still a load problem.
+3. **Hook commands.** Hook records carry no `command`. The token-sparen probe now also accepts an
+   ok hook whose record names no command, and still needs the session file of exactly this
+   session. A reported command must still be token-sparen's. The probes of the other tools are
+   unchanged, so they need their own calibration before E4. The check for another arm's tool
+   in hook commands sees nothing without `command` either.
+
+Items 2 and 3 are the calibration against real streams that M5 Task 13 planned. They change
+E4's `bench/classify.py` and `bench/liveness.py`.
+
+### D7. Drift check and code review (revision 6)
+The drift check found no blockers. Changes:
+
+- **macOS only.** On native Linux Docker, the host user could not scan or remove the container's
+  root-owned outputs.
+- **Unscanned outputs.** Every result records `scanned`: the outputs were leak-scanned after the
+  container was gone. `go` needs `scanned`. When `smoke` and `rest` start (even when they then
+  refuse) and end, and no bench container exists, the outputs of any run without a result that
+  says `scanned` are quarantined. This needs no key. Until the next such command, the outputs of
+  an interrupted run can hold the key.
+- The pilot also scans directory names. The shared scanner does not change.
+- A check that fails after a run no longer loses the reasons found before it.
+- A status line that cannot be printed never stops a run. A failed final cleanup makes the
+  command exit 1. Paths with `:` (Docker cannot mount them) are refused by `init` and again
+  before each commitment. `init` fetches `main` whatever the clone's refspec. A failed `init`
+  says that nothing was committed and which directory to delete.
+- P9 covers `init`, apart from git's own data, which its required fetch updates. P10 covers the
+  check right before the commitment.
+
+Shared fixes that also change E4, each with a test:
+- **Built-in plugins:** one can no longer hide another entry with the same name (in
+  `bench/streamjson.py` and `verify_load`), and tool names are compared without case.
+- **token-sparen liveness:** the fallback in D6 item 3 applies only when no hook names a command
+  and every `SessionStart` and `UserPromptSubmit` hook succeeded, with at least one of them. It
+  cannot tell whose unnamed hook ran; the session file and the load check cover that.
+- **Stream records** (and side-call transcripts) are split only at newlines. JSON strings may
+  hold raw U+0085, U+2028 or U+2029, and `str.splitlines()` could lose a result and its cost.
+
 ## Acceptance tests
 
 | # | Failure | Test |
@@ -159,7 +214,7 @@ and not changed**. The pilot is not a stage.
 | P5 | the key reaches argv, the container environment, logs, stdout, stderr, state or results | every captured surface is scanned for the full key |
 | P6 | a wrong, missing or empty credential | backend and `entry.sh` (run under `sh`) cases; the pilot's own environment |
 | P7 | a key leak is missed | raw, base64 and percent-encoded exact key: quarantined and stopped |
-| P8 | E4 changes | snapshots of E4 argv, container environment and the agent environment from `entry.sh`; an E4 `end` record; E4 token acceptance and scan results as before; the existing bench tests pass |
+| P8 | E4 changes | snapshots of E4 argv, container environment and the agent environment from `entry.sh`; an E4 `end` record; the env scrub stays on for E4; E4 token acceptance and scan results as before; the existing bench tests pass |
 | P9 | pilot data reaches E4 | the `sys.modules` test; a full fake pilot writes only under its own state directory |
 | P10 | leftover containers or secrets | found before: no commitment, no start; found after: stop; secrets purged only when no container exists |
 | P11 | an infrastructure failure passes as a budget end | the subtype combined with auth, rate, API, load, bookkeeping, patch, timeout, a pending API retry and API statuses (400, 402, 404): each stops; only the clean case goes on |

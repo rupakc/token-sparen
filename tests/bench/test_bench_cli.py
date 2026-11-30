@@ -463,3 +463,21 @@ def test_real_publish_needs_the_main_checkout(
     ws, _, _ = _real_copy(dry_ws, tmp_path)
     with pytest.raises(cli.CliError, match="--repo"):
         cli.report_step(ws, "screening", publish=True)
+
+
+def test_p8_e4_token_rules_are_shared_not_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bench import credentials as cr
+
+    assert cli.read_token is cr.read_token and cli.CliError is cr.CliError
+    assert cli.TOKEN_FILE_ENV == cr.TOKEN_FILE_ENV and cli.EXIT_USAGE == cr.EXIT_USAGE == 2
+    assert cli.CliError("x").code == 2 and cli.CliError("x", 7).code == 7
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    path = tmp_path / "tok"
+    for value in (SECRET, "any-other-prefix", "sk-ant-api03-" + "Z" * 40):  # no prefix rule in E4
+        path.write_text(value, encoding="utf-8")
+        path.chmod(0o600)
+        assert cli.read_token(path) == value
+    monkeypatch.setenv(cli.TOKEN_FILE_ENV, str(path))
+    assert cli.read_token(None) == value

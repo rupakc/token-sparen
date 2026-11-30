@@ -56,6 +56,34 @@ local; every later publication first pushes each pending commit alone, in order.
 per push after every graded block, a heartbeat every three hours
 while running or waiting, and one at the end. `gate` fetches the branch first.
 
+## API-key pilot (never part of E4)
+
+`python -m bench.pilot` is a standalone, capped cost probe (macOS only) paid by an API key
+([plan](../docs/plans/2026-11-30-e4-api-key-pilot.md)): 8 fixed runs (4 tasks, `baseline` and
+`token-sparen`) that measure cost, wall time and arm liveness. It is not a stage. It uses none of
+the E4 scheduler, ledgers, quota journal, grading, gate or reports, supports no claim, and is
+never graded or published. No E4 campaign may run during it.
+
+| Command | Does |
+|---|---|
+| `init --workspace W --commit SHA` | pins every input in `plan.json`, once; `SHA` is this clean checkout's `HEAD` and in `origin/main` |
+| `smoke --key-file F` | attempts 1-2 |
+| `rest --key-file F --owner-approved-smoke` | attempts 3-8, after the owner's approval |
+| `status` | the committed total, each result and why the pilot stopped |
+
+`W` needs `toolchain/`, the two templates, the dataset and the four task images. State lives in
+`~/.token-sparen-bench/pilot/` (the password database's home; `$TOKEN_SPAREN_BENCH_STATE` is
+refused) and is never recreated. An attempt commits $6 durably before its container starts and
+starts at most once. Any missing, invalid or non-`go` result stops the pilot for good. A CLI
+budget of $2 per attempt is a client-side estimate that spend can pass, so $6 is headroom, not a
+proven bound; a provider-side limit is the only independent stop. The key comes only from a
+private file (mode 0600, yours, not a link). `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
+`CLAUDE_CODE_OAUTH_TOKEN` in the environment are refused. The subprocess env
+scrub is off in the pilot only (plan D6): the agent's commands have the key in their
+environment and network access, so set a provider-side limit first and revoke the key right
+afterwards. Exit codes: `0` done, `1` the attempt stopped the pilot (or
+an unexpected error), `2` a refusal.
+
 ## Dry run
 
 `python -m bench run --dry-run --campaign ci --out DIR` runs screening, grade, analyse, power,
@@ -73,4 +101,6 @@ isolation · `freeze` frozen plugin · `backends` fake and Docker runs · `strea
 `liveness`, `leak` run metrics, statuses, liveness and the token scan · `patch` patch extraction ·
 `ledger`, `quota`, `scheduler` the resumable campaign · `grade` local grading and preflight ·
 `stats`, `power`, `stages`, `gate` statistics, sizing, stages and the release gate · `anchors`
-external chain anchors · `report`, `e4`, `svg` the published report · `cli` this command line.
+external chain anchors · `report`, `e4`, `svg` the published report · `credentials` the credential
+file checks · `cli` this command line · `pilot`, `pilot_plan`, `pilot_state`, `pilot_verdict` the
+standalone API-key pilot.
