@@ -257,7 +257,8 @@ def test_create_with_an_unusable_budget(tmp_path: Path, case: str) -> None:
         box.symlink_to(tmp_path / "other")
 
     def names() -> list[str]:  # taking the lock may create its file
-        return sorted(p.name for p in tmp_path.rglob("*") if p.suffix != ".lock")
+        found = [p for p in tmp_path.rglob("*") if p.suffix != ".lock"]
+        return sorted(f"{p} {p.lstat().st_mode} {p.is_file() and p.read_bytes()!r}" for p in found)
 
     before = names()
     with pytest.raises(bl.JournalInvalid):
@@ -268,10 +269,70 @@ def test_create_with_an_unusable_budget(tmp_path: Path, case: str) -> None:
 def test_create_with_an_unreadable_journal_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _create(tmp_path)
-    monkeypatch.setattr(bl.os, "read", _raiser(OSError(errno.EIO, "x")))
-    with pytest.raises(bl.JournalFailed):
-        _create(tmp_path)
+    _, path = _new(tmp_path)
+    before = path.read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(bl.os, "read", _raiser(OSError(errno.EIO, "x")))
+        with pytest.raises(bl.JournalFailed):
+            _create(tmp_path)
+    assert path.read_bytes() == before
+
+
+def test_an_unreadable_budget_is_never_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    box = tmp_path / "budget"
+    box.mkdir(mode=0o700)
+    inode = box.stat().st_ino
+    real = os.lstat
+
+    def lstat(path: Any, *args: Any, **kw: Any) -> os.stat_result:
+        if str(path).endswith("budget"):
+            raise OSError(errno.EIO, "x")
+        return real(path, *args, **kw)
+
+    with monkeypatch.context() as m, bl.journal_lock(tmp_path):
+        m.setattr(bl.os, "lstat", lstat)
+        with pytest.raises(bl.JournalFailed):
+            bl.create(tmp_path, HOST)
+    assert box.stat().st_ino == inode and list(box.iterdir()) == []
+
+
+@POSIX
+@pytest.mark.parametrize("existing", [True, False])
+def test_the_umask_does_not_change_the_modes(tmp_path: Path, existing: bool) -> None:
+    parent = tmp_path / "state"
+    if existing:
+        parent.mkdir(mode=0o700)
+    old = os.umask(0o377)
+    try:
+        _create(parent)
+    finally:
+        os.umask(old)
+    assert _read(bl.Log(parent)) == [HOST]
+    modes = {p.name: p.stat().st_mode & 0o7777 for p in [parent, *parent.rglob("*")]}
+    assert modes == {
+        "state": 0o700,
+        "budget": 0o700,
+        "journal.jsonl": 0o600,
+        "budget-journal.lock": 0o600,
+    }
+
+
+@pytest.mark.parametrize("read_before", [False, True])
+def test_an_unreadable_parent_is_not_a_missing_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_before: bool
+) -> None:
+    log, _ = _new(tmp_path)
+    if read_before:
+        _read(log)
+    with monkeypatch.context() as m:
+        m.setattr(bl.Path, "is_dir", lambda _self: False)  # Python 3.14 hides every OSError
+        m.setattr(bl.os, "stat", _raiser(OSError(errno.EIO, "x")))
+        with pytest.raises(bl.JournalFailed), log.locked():
+            pass
+    with pytest.raises(bl.JournalFailed), log.locked():
+        pass
 
 
 def test_two_first_creates_make_one_journal(tmp_path: Path) -> None:
@@ -430,6 +491,8 @@ def test_a_failed_sync_ends_this_log_but_the_record_survives(
         lambda: _append(log, X),
         lambda: _read(bl.Log(parent)),
         lambda: _create(parent),
+        lambda: bl.create(parent, HOST),
+        lambda: bl.journal_lock(parent).__enter__(),
     ):
         with pytest.raises(bl.JournalFailed):
             use()
@@ -460,8 +523,14 @@ def test_a_failed_write_ends_this_log(tmp_path: Path, monkeypatch: pytest.Monkey
         m.setattr(bl.os, "write", write)
         with pytest.raises(bl.JournalFailed):
             _append(log, X)
-    with pytest.raises(bl.JournalFailed):
-        _read(bl.Log(tmp_path))
+    for use in (
+        lambda: _read(log),
+        lambda: _append(log, X),
+        lambda: _read(bl.Log(tmp_path)),
+        lambda: _create(tmp_path),
+    ):
+        with pytest.raises(bl.JournalFailed):
+            use()
     new_process()
     assert _read(bl.Log(tmp_path)) == [HOST]
 
@@ -566,7 +635,7 @@ def test_a_section_keeps_every_other_error(tmp_path: Path, exc: type[BaseExcepti
 
 def test_waiting_threads_are_not_blocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     log, other = _new(tmp_path)[0], bl.Log(tmp_path)
-    inside, go = threading.Event(), threading.Event()
+    inside, go, waiting = threading.Event(), threading.Event(), threading.Event()
     real = bl.sync_file
     seen: list[Any] = []
 
@@ -587,23 +656,34 @@ def test_waiting_threads_are_not_blocked(tmp_path: Path, monkeypatch: pytest.Mon
         writer = threading.Thread(target=log.append, args=(X,))
         writer.start()
         assert inside.wait(10)
+        real_locked = bl.locked
+
+        def locked(*args: Any, **kw: Any) -> Any:
+            waiting.set()
+            return real_locked(*args, **kw)
+
+        monkeypatch.setattr(bl, "locked", locked)
         reader = threading.Thread(target=wait_and_read)
         reader.start()
+        assert waiting.wait(10)
+        reader.join(0.1)
+        assert reader.is_alive() and seen == []
         go.set()
         writer.join()
     reader.join()
     assert seen == [[HOST, X]]
 
 
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), OSError("x")], ids=["interrupt", "os"])
 def test_a_second_call_under_the_same_lock_is_blocked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: BaseException
 ) -> None:
     log, path = _new(tmp_path)
     with log.locked():
         log.read_new()
         with monkeypatch.context() as m:
-            m.setattr(bl, "sync_file", _raiser(KeyboardInterrupt()))
-            with pytest.raises(KeyboardInterrupt):
+            m.setattr(bl, "sync_file", _raiser(exc))
+            with pytest.raises((KeyboardInterrupt, bl.JournalFailed)):
                 log.append(X)
         before = path.read_bytes()
         for use in (log.read_new, lambda: log.append(X), lambda: bl.create(tmp_path, HOST)):
@@ -670,6 +750,17 @@ def test_found_records_are_synced_before_use(
     with pytest.raises(bl.JournalFailed):
         _read(log)
     assert log.count == 2
+
+
+@POSIX
+def test_a_failed_directory_sync_returns_no_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log, _ = _new(tmp_path)
+    monkeypatch.setattr(bl, "sync_dir", _raiser(OSError(errno.EIO, "x")))
+    with pytest.raises(bl.JournalFailed):
+        _read(log)
+    assert log.count == 0
 
 
 def _swap(path: Path) -> None:
@@ -806,6 +897,28 @@ def test_unsafe_files_are_refused(tmp_path: Path, case: str) -> None:
         _read(bl.Log(tmp_path))
 
 
+@POSIX
+@pytest.mark.parametrize("how", ["copy", "link"])
+def test_a_file_swapped_while_it_is_opened_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    _, path = _new(tmp_path)
+    real = os.open
+
+    def swap_then_open(name: Any, *args: Any, **kw: Any) -> int:
+        if Path(name) == path:
+            if how == "copy":
+                _swap(path)
+            else:
+                path.rename(tmp_path / "other")
+                path.symlink_to(tmp_path / "other")
+        return real(name, *args, **kw)
+
+    monkeypatch.setattr(bl.os, "open", swap_then_open)
+    with pytest.raises(bl.JournalInvalid):
+        _read(bl.Log(tmp_path))
+
+
 def test_one_journal_has_one_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     parent = tmp_path / "state"
     _new(parent)
@@ -826,6 +939,49 @@ def test_one_journal_has_one_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             _read(bl.Log(name))
 
 
+def test_another_spelling_of_the_same_directory_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A case-insensitive disk: ``realpath`` keeps the caller's spelling."""
+    parent, other = tmp_path / "state", tmp_path / "STATE"
+    _new(parent)
+    if not other.exists():
+        pytest.skip("this disk is case-sensitive")
+    with pytest.raises(KeyboardInterrupt), bl._section(os.path.realpath(parent)):
+        raise KeyboardInterrupt
+    with pytest.raises(bl.JournalFailed):
+        _read(bl.Log(other))
+    with pytest.raises(bl.JournalFailed), bl.journal_lock(other):
+        pass
+
+
+@pytest.mark.parametrize("when", ["mark", "check"])
+def test_a_parent_that_cannot_be_identified_blocks_every_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    root, other = os.path.realpath(tmp_path / "a"), tmp_path / "b"
+    _create(Path(root))
+    _create(other)
+    with monkeypatch.context() as m:
+        m.setattr(bl.os, "stat", _raiser(OSError(errno.EIO, "x")))
+        if when == "mark":
+            bl._add_mark(root)
+        else:
+            with pytest.raises(bl.JournalFailed):
+                bl._check_marks(root)
+    for parent in (Path(root), other):  # ``other`` could be another name of the first one
+        with pytest.raises(bl.JournalFailed):
+            _read(bl.Log(parent))
+
+
+def test_a_blocked_log_reports_the_block_before_a_caller_error(tmp_path: Path) -> None:
+    log, _ = _new(tmp_path)
+    with log.locked():
+        bl._add_mark(os.path.realpath(tmp_path))
+        with pytest.raises(bl.JournalFailed):
+            log.append(X)
+
+
 @POSIX
 def test_a_saved_path_that_moves_is_refused(tmp_path: Path) -> None:
     parent, moved = tmp_path / "state", tmp_path / "moved"
@@ -835,6 +991,7 @@ def test_a_saved_path_that_moves_is_refused(tmp_path: Path) -> None:
     parent.symlink_to(moved)
     with pytest.raises(bl.JournalInvalid):
         _read(log)
+    assert not any(bl._marks.values())  # the old path was never used again
     parent.unlink()
     moved.rename(parent)
     with pytest.raises(bl.JournalInvalid):
@@ -864,6 +1021,16 @@ def test_the_directories_are_always_synced(
     monkeypatch.setattr(bl, "sync_dir", sync_dir)
     monkeypatch.setattr(bl.os, "rename", rename)
     three = sorted(["budget", "state", tmp_path.name])
+    if existing:  # a process that was stopped after the rename: the next read syncs too
+        with monkeypatch.context() as m:
+            m.setattr(bl, "sync_dir", lambda p: p.name.endswith(".tmp") or _raiser(OSError())())
+            with pytest.raises(bl.JournalFailed):
+                _create(parent)
+        new_process()
+        events.clear()
+        assert _read(bl.Log(parent)) == [HOST] and sorted(events) == three
+        shutil.rmtree(parent / "budget")
+        events.clear()
     _create(parent)
     assert events[:2] == ["tmp", "rename"] and sorted(events[2:]) == three
     events.clear()

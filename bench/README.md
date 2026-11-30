@@ -101,6 +101,9 @@ isolation · `freeze` frozen plugin · `backends` fake and Docker runs · `strea
 `liveness`, `leak` run metrics, statuses, liveness and the token scan · `patch` patch extraction ·
 `ledger`, `quota`, `scheduler` the resumable campaign · `grade` local grading and preflight ·
 `stats`, `power`, `stages`, `gate` statistics, sizing, stages and the release gate · `anchors`
-external chain anchors · `report`, `e4`, `svg` the published report · `credentials` the credential
+external chain anchors · `report`, `e4`, `svg` the published report · `budget_log`, `budget` the
+durable spending journal of the E4 proxy and its rules (nothing uses them yet;
+[spec](../docs/plans/2026-11-30-e4-credential-proxy.md),
+[plan](../docs/plans/2026-11-30-e4-budget-journal.md)) · `credentials` the credential
 file checks · `cli` this command line · `pilot`, `pilot_plan`, `pilot_state`, `pilot_verdict` the
 standalone API-key pilot.

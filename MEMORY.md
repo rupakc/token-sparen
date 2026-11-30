@@ -1968,3 +1968,13 @@ and the two new issues they found.
   themselves, and cut-off runs are published. No cap is set, and no paid run is authorised. This
   settles points (1) and (2) of the pilot entry in the plan only: E4 still needs the
   implementation, the offline rehearsal, the probe calibration and the owner's key and caps.
+- 2026-11-30 E4 budget journal (part 1 of the proxy, plan `2026-11-30-e4-budget-journal.md`; nothing
+  uses it yet, so E4 does not change). `bench/budget_log.py` stores the bytes: one-step creation,
+  a record counts only with its newline, every record is synced before it takes effect, and bytes
+  found after a crash are synced before they are used. A failed or interrupted file operation
+  blocks the journal for the whole process; a state that may not match the file blocks only its
+  `Budget` (a new one replays the file). `bench/budget.py` checks every record against the state
+  **before** it is written, and replay applies the same rules to existing records. Every charge
+  above its reservation needs an `overcharge` stop first. After an append, no error is ever
+  reported as a refusal. The spec is no longer reviewed cold as a whole: each part's plan is, until
+  there are no blockers (decided by the drafter under the owner's delegation).

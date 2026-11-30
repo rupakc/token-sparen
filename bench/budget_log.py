@@ -10,7 +10,8 @@ Every read and write happens under `journal_lock`. Its file lies next to ``budge
 the lock never creates the state.
 
 **Failures block the process.** `create`, `Log.read_new` and `Log.append` each run in a
-`_section`, which marks the journal's real path before it touches a file. The section removes its
+`_section`, which marks the state directory (its real path and its identity) before it touches
+a file. The section removes its
 own mark only after a normal end or an error that is raised before the file has changed. Every
 other end, ``KeyboardInterrupt`` included, leaves the mark, and the process never uses this
 journal again. An ``OSError`` while taking the lock adds a mark that is never removed.
@@ -85,37 +86,72 @@ _SAFE = (JournalMissing, JournalLost, JournalExists, JournalInvalid, JournalUsag
 
 # --- blocked journals -------------------------------------------------------------------------
 
-_marks: dict[str, set[object]] = {}  # real path of the parent -> marks; any mark blocks it
+_marks: dict[str, set[object]] = {}  # name of a parent (`_names`) -> marks; any mark blocks it
 _marks_lock = threading.Lock()
+_EVERY = "*"  # a mark under this name blocks every journal
 
 
 def _failed() -> JournalFailed:
     return JournalFailed("an earlier file operation failed: start a new process")
 
 
-def _add_mark(key: str) -> None:
-    with _marks_lock:
-        _marks.setdefault(key, set()).add(object())
+def _names(root: str) -> tuple[str, ...] | None:
+    """The names a parent is blocked under: its real path and, if it exists, its identity (a
+    case-insensitive disk has several real paths for one directory). None if the identity
+    cannot be read. An inode can be used again after a directory is deleted, which can block a
+    new directory too: too much, never too little."""
+    try:
+        st = os.stat(root)
+    except (FileNotFoundError, NotADirectoryError):
+        return (root,)
+    except OSError:
+        return None
+    return (root, f"{st.st_dev}:{st.st_ino}") if st.st_ino else (root,)
 
 
-def _check_marks(key: str) -> None:
+def _add_mark(root: str) -> None:
+    """A permanent mark. Without the identity, another spelling could get around it, so then
+    it blocks every journal."""
+    mark, names = object(), _names(root) or (root, _EVERY)
     with _marks_lock:
-        if _marks.get(key):
-            raise _failed()
+        for name in names:
+            _marks.setdefault(name, set()).add(mark)
+
+
+def _usable_names(root: str) -> tuple[str, ...]:
+    """The names of ``root``, or `JournalFailed` if it is blocked or cannot be identified."""
+    names = _names(root)
+    if names is None:
+        _add_mark(root)
+        raise _failed()
+    return names
+
+
+def _check_blocked(names: tuple[str, ...]) -> None:
+    """The caller holds ``_marks_lock``."""
+    if any(_marks.get(name) for name in (*names, _EVERY)):
+        raise _failed()
+
+
+def _check_marks(root: str) -> None:
+    names = _usable_names(root)
+    with _marks_lock:
+        _check_blocked(names)
 
 
 @contextmanager
-def _section(key: str) -> Iterator[None]:
+def _section(root: str) -> Iterator[None]:
     """One file operation (see the module docstring); never nested."""
-    mark = object()
+    mark, names = object(), _usable_names(root)
     with _marks_lock:
-        if _marks.get(key):
-            raise _failed()
-        _marks.setdefault(key, set()).add(mark)
+        _check_blocked(names)
+        for name in names:
+            _marks.setdefault(name, set()).add(mark)
 
     def release() -> None:
         with _marks_lock:
-            _marks.get(key, set()).discard(mark)
+            for name in names:
+                _marks[name].discard(mark)
 
     try:
         yield
@@ -266,7 +302,8 @@ def _open_journal(root: Path) -> int:
         raise
     try:
         now = os.fstat(fd)
-        if now.st_ino and _identity(now) != _identity(before):
+        known = sys.platform != "win32" or now.st_ino  # 0: Windows does not know it
+        if known and _identity(now) != _identity(before):
             raise JournalInvalid("the journal was replaced while it was opened")
     except BaseException:
         os.close(fd)
@@ -277,6 +314,16 @@ def _open_journal(root: Path) -> int:
 # --- lock and creation ------------------------------------------------------------------------
 
 
+def _make_lock_file(path: Path) -> None:
+    """`locked` would create it with the umask applied, and might never open it again."""
+    try:
+        fd = os.open(path, _FILE_FLAGS | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return
+    os.close(fd)
+    os.chmod(path, 0o600)
+
+
 @contextmanager
 def _hold(root: Path, *, create_parent: bool, timeout: float | None) -> Iterator[None]:
     key = str(root)
@@ -284,10 +331,12 @@ def _hold(root: Path, *, create_parent: bool, timeout: float | None) -> Iterator
         if create_parent:
             try:
                 os.mkdir(root, 0o700)
+                os.chmod(root, 0o700)  # whatever the umask is
             except FileExistsError:
                 pass
-        if not root.is_dir():
+        if not stat.S_ISDIR(os.stat(root).st_mode):  # only a missing one may look missing
             raise FileNotFoundError
+        _make_lock_file(root / f"{LOCKNAME}.lock")
         lock = locked(root / LOCKNAME, timeout=LOCK_TIMEOUT_S if timeout is None else timeout)
         lock.__enter__()
     except FileNotFoundError:
@@ -309,7 +358,11 @@ def journal_lock(
 ) -> AbstractContextManager[None]:
     """The exclusive journal lock of ``parent``. ``create_parent`` makes ``parent`` itself, but
     nothing above it. Only errors from taking the lock are converted; errors of the ``with``
-    block pass unchanged."""
+    block pass unchanged.
+
+    `locked` tightens an existing ``parent`` to 0700. It would also make ``parent`` (and what is
+    above it) again if that were deleted between our check and the lock; ``budget/`` would still
+    be missing then, so a journal never looks new to an object that has read it."""
     root = Path(os.path.realpath(parent))
     return _hold(root, create_parent=create_parent, timeout=timeout)
 
@@ -320,12 +373,18 @@ def create(parent: Path, first: Mapping[str, Any]) -> None:
     root = Path(os.path.realpath(parent))
     data = encode(first)
     with _section(str(root)):
-        if os.path.lexists(root / DIRNAME):
+        try:
+            os.lstat(root / DIRNAME)
+        except FileNotFoundError:  # no other error may look like a missing directory
+            pass
+        else:
             _refuse_existing(root)
         tmp = root / f"{DIRNAME}-{secrets.token_hex(8)}.tmp"
         os.mkdir(tmp, 0o700)
+        os.chmod(tmp, 0o700)  # whatever the umask is, and without an inherited setgid bit
         fd = os.open(tmp / FILENAME, _FILE_FLAGS | os.O_CREAT | os.O_EXCL, 0o600)
         try:
+            os.chmod(tmp / FILENAME, 0o600)
             _write_all(fd, data)
             sync_file(fd)
         finally:
@@ -396,10 +455,10 @@ class Log:
         """Write and sync one record. The caller has called `read_new` since it took the lock."""
         self._check_usable()
         data = encode(rec)
-        if self._file is None:
-            raise JournalUsage("read_new must come before append")
         try:
             with _section(str(self._root)):
+                if self._file is None:
+                    raise JournalUsage("read_new must come before append")
                 self._append(data)
         except JournalInvalid as exc:
             self._invalid = str(exc)
