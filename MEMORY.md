@@ -1957,3 +1957,14 @@ and the two new issues they found.
   every real preflight would have waited 6 h and then failed. Only the grader takes the lock
   now; a test runs the command with the real `LocalSwebench` and a fake harness. Found in a
   cold review of the E4 proxy spec.
+- 2026-11-30 E4 credential proxy (plan `2026-11-30-e4-credential-proxy.md`, not implemented). The
+  owner let the drafter choose the credential, and later delegated the design decisions with
+  repeated self-review. Money, caps, keys, signatures, releases and the gate stay with the owner
+  (the drafter's reading of that delegation). Chosen by the drafter under it, not by the owner:
+  a host-side proxy with a new, dedicated API key (replaces the 2026-11-27 "OAuth token only"
+  answer for E4); the env scrub off, because no real key is in a container; a run that reaches
+  the run cap is graded; WebSearch off for all arms; the Max quota rules no longer apply to E4
+  runs, while confirmation keeps the gate's pace; exact model ids; unknown costs never end a run by
+  themselves, and cut-off runs are published. No cap is set, and no paid run is authorised. This
+  settles points (1) and (2) of the pilot entry in the plan only: E4 still needs the
+  implementation, the offline rehearsal, the probe calibration and the owner's key and caps.
