@@ -15,7 +15,7 @@ import json
 import os
 import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -424,6 +424,39 @@ def test_grading_holds_bench_lock(tmp_path: Path) -> None:
     )
     local.grade(_preds(tmp_path, [DJANGO]), "r", [DJANGO])
     assert seen == [True]
+
+
+def test_the_preflight_command_does_not_wait_for_its_own_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `locked` is not re-entrant: holding bench.lock around the grader, which takes it for each
+    # harness run, made every real preflight time out
+    from bench import cli
+
+    def harness(argv: Sequence[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        preds = Path(_flag(argv, "-p") or "").read_text("utf-8")
+        return Recorder({DJANGO: gr.NOOP_MODEL not in preds})(argv, **kw)
+
+    ws = tmp_path / "ws"
+    local = gr.LocalSwebench(
+        tmp_path / "v",
+        tmp_path / "d.jsonl",
+        ws / "grading" / "reports",
+        "swebench5-arm64",
+        run=harness,
+        workspace=ws,
+        capper=FakeCapper(),
+    )
+    task = next(t for t in cli.load_pool() if t.mini)
+    monkeypatch.setattr(gr, "LOCK_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(cli, "_require_benchmark_host", lambda: None)
+    monkeypatch.setattr(cli, "_require_harness", lambda ws: None)
+    monkeypatch.setattr(cli, "_real_grader", lambda ws: local)
+    monkeypatch.setattr(cli, "load_pool", lambda: [replace(task, instance_id=DJANGO)])
+    row = {"instance_id": DJANGO, "patch": "diff gold\n"}
+    monkeypatch.setattr(cli, "load_dataset_rows", lambda root: {DJANGO: row})
+    assert cli.main(["preflight", "--out", str(ws)]) == 0
+    assert gr.preflight_ok(ws / "grading") == {DJANGO}
 
 
 # --- predictions --------------------------------------------------------------------------

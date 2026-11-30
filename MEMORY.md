@@ -1952,3 +1952,8 @@ and the two new issues they found.
   (3) calibrate the competitors' probes and the `TOOL_MARKERS` check. Watch how often
   token-sparen acts in E4 runs, and report it. Never pick tasks or lower the 2000-token floor
   to change the result.
+- 2026-11-30 preflight lock fix: the real `python -m bench preflight` held `W/bench.lock` around
+  the grader, which takes the same lock for each harness run. `locked` is not re-entrant, so
+  every real preflight would have waited 6 h and then failed. Only the grader takes the lock
+  now; a test runs the command with the real `LocalSwebench` and a fake harness. Found in a
+  cold review of the E4 proxy spec.

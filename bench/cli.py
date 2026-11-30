@@ -1412,10 +1412,8 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         grader = _real_grader(ws)
         rows = load_dataset_rows(ws.root)
         ids = {t.instance_id for t in load_pool() if args.tasks == "pool" or t.mini}
-        from token_sparen.store.jsonstore import locked
-
-        with locked(ws.root / "bench", timeout=sc.BENCH_LOCK_TIMEOUT_S):
-            preflight([r for i, r in rows.items() if i in ids], grader, work=ws.grading)
+        # the grader takes bench.lock for each harness run (`locked` is not re-entrant)
+        preflight([r for i, r in rows.items() if i in ids], grader, work=ws.grading)
     ok = preflight_ok(ws.grading)
     print(f"preflight: {len(ok)} task(s) ok")
     return 0
