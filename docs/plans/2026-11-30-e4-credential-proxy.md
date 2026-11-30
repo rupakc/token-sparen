@@ -68,9 +68,11 @@ that injects the user's own token. The pilot's approval and budget do not carry 
 
 ### D1. Topology and lifecycle
 
-- New modules, standard library only: `bench/proxy.py` (HTTP), `bench/budget_log.py` (the journal's bytes) and `bench/budget.py` (its rules and arithmetic). They import only `streamjson` and `jsonstore` from outside, so the pilot's import
-  test still holds. `bench/ledger.py` does not change its file handling: the journal has its own
-  writer and reader (D5).
+- New modules, standard library only: `bench/proxy.py` (HTTP), `bench/proxy_policy.py` (policy,
+  body checks and reservations), `bench/proxy_meter.py` (charges), `bench/budget_log.py` (the
+  journal's bytes) and `bench/budget.py` (its rules and arithmetic). They import only `streamjson`
+  and `jsonstore` from outside, so the pilot's import test still holds. `bench/ledger.py` does not
+  change its file handling: the journal has its own writer and reader (D5).
 - `DockerBackend` gets a `ProxyFactory`. Its `open(req)` returns a session with `url`, `run_token`,
   `secret` (for the leak scan), `revoke()` and `close() -> ProxyReport`. `RunOutcome` gains `proxy:
   ProxyReport | None` and `stops: tuple[StopReason, ...]` (D6). It has all the run's stops in
@@ -141,10 +143,11 @@ that injects the user's own token. The pilot's approval and budget do not carry 
   `budget recover --lost-workspace --campaign C` is the only way to close the run. It needs a valid
   journal and no `--out` or key. Under the account lock, it confirms that no bench container is
   left, settles the open reservations in full, syncs a `stop` with reason `unscanned` (which
-  retires the key) and a `campaign_end` (unless the campaign has already ended), and then writes `run_close`. After a crash, it repeats
-  only the records that are missing. It never reads or deletes a directory, and the owner is told
-  to delete what is left of it. It refuses if the workspace recorded in `init` is still `ready`.
-  For this check, `init` also keeps the workspace's path (user-local, never published).
+  retires the key) and a `campaign_end` (unless the campaign has already ended), and then writes
+  `run_close`. After a crash, it repeats only the records that are missing. It never reads or
+  deletes a directory, and the owner is told to delete what is left of it. It refuses if the
+  workspace recorded in `init` is still `ready`. For this check, `init` also keeps the workspace's
+  path (user-local, never published).
 - **Locks**, always in this order: account lock, `bench.lock`, journal lock. There is **one**
   `bench.lock`, `W/bench.lock`, which grading uses today. `LocalSwebench.grade` takes it for each
   harness run, so `preflight` and `grade` must not hold it around the grader (`locked` is not
@@ -159,17 +162,19 @@ that injects the user's own token. The pilot's approval and budget do not carry 
   `run`, `smoke` and `rehearse` hold the account lock for their whole life and `bench.lock` around
   each container (D9 describes the processes of `rehearse`). The journal lock is
   `<home>/.token-sparen-bench/budget-journal.lock`, outside `budget/`, so taking it never creates
-  `budget/`. Everything that writes takes it, the first `init` included. Reads take it too, because a read without it could mix an old torn tail with the line that replaces it. Commands that only read (`status`, for example) hold it only for this read, and never create the state's parent directory. `budget` commands take only the journal lock and
-  hold it for the whole check and write, so they also work during a run. There are three
-  exceptions. `end-campaign` and `reconcile` first take the account lock, so they are refused while
-  a scheduler lives, even if it only waits. `recover` takes all three locks, but `--lost-workspace`
-  only the account and journal locks, because its `bench.lock` is lost. Both forms of `recover`
-  make the host check first. Timeouts: none for the account lock (a second command is refused at
-  once, as today), 6 h for `bench.lock` (as today) and 30 s for the journal lock. After 30 s a
-  `budget` command fails, and for the proxy it is a journal failure (hand-over). If `bench.lock`
-  times out, the command exits with 2 (`StoreBusy` joins `_REFUSALS`). `run_open` is only written
-  under `bench.lock`, so the ledger `start` then has no `end` and is treated like a crash before
-  the container.
+  `budget/`. Everything that writes takes it, the first `init` included. Reads take it too, because
+  a read without it could mix an old torn tail with the line that replaces it. Commands that only
+  read (`status`, for example) hold it only for this read, and never create the state's parent
+  directory. `budget` commands take only the journal lock and hold it for the whole check and
+  write, so they also work during a run. There are three exceptions. `end-campaign` and `reconcile`
+  first take the account lock, so they are refused while a scheduler lives, even if it only waits.
+  `recover` takes all three locks, but `--lost-workspace` only the account and journal locks,
+  because its `bench.lock` is lost. Both forms of `recover` make the host check first. Timeouts:
+  none for the account lock (a second command is refused at once, as today), 6 h for `bench.lock`
+  (as today) and 30 s for the journal lock. After 30 s a `budget` command fails, and for the proxy
+  it is a journal failure (hand-over). If `bench.lock` times out, the command exits with 2
+  (`StoreBusy` joins `_REFUSALS`). `run_open` is only written under `bench.lock`, so the ledger
+  `start` then has no `end` and is treated like a crash before the container.
 
 ### D2. Credentials
 
@@ -246,11 +251,13 @@ another request. Checks run in this order:
    an allowed model. For `/v1/messages`, also: `max_tokens` is a positive integer up to the model's
    maximum output; only client tools (no `type`, `custom`, or a type on the list). Server tools are
    never put on the list, typed tool-search tools included, because the API can sample more than
-   once for them; only allowed `context_management` edits, **never compaction**; `speed` and
-   `service_tier` absent or `standard` and `standard_only`/`auto`; no `source` object of type `url`
-   or `file` at **any** depth of `system` and `messages`, `tool_result` content included.
-   `inference_geo`, `mcp_servers`, `container`, `fallbacks` and `thread` may never be put on the
-   list of allowed fields. Compaction is excluded because its usage is billed outside the top-level
+   once for them; `context_management` with no other key than `edits`, and only allowed edits,
+   **never compaction**; `speed` and `service_tier` absent or `standard` and
+   `standard_only`/`auto`; in `system` and `messages`, every `source` object has the type `base64`,
+   `text` or `content`, at any depth of the content (`tool_result` included). Tool definitions and
+   the `input` of tool calls are not content, so they are not searched. `inference_geo`,
+   `mcp_servers`, `container`, `fallbacks`, `thread` and `compaction` may never be put on the list
+   of allowed fields. Compaction is excluded because its usage is billed outside the top-level
    counts.
 
 **Parsing.** Before the JSON parser runs, a linear scan that skips strings counts brackets and
@@ -307,12 +314,17 @@ answer from this section while the token is valid. It is not a probe, nor an ans
 - **Response:** the status, the body bytes and all headers are passed on, `retry-after`,
   `x-should-retry` and rate-limit headers included. The exceptions are hop-by-hop headers,
   `Set-Cookie`, `anthropic-organization-id` and `anthropic-workspace-id` (private account data).
-  Framing is redone as needed. Server-sent events are flushed as they arrive. A parser reads a copy
-  and never changes the bytes. It holds back only the **end** of a response until its `settle`, and
-  any `stop`, is synced: the whole last event of a stream (`message_stop` or `error`), the last
-  byte of any other body, or the headers if the body is empty. Everything before that passes at
-  once. So a client that waits for the end never sends its next request before this charge and its
-  stops count. If that sync fails, the end is never sent, and the connection is aborted.
+  Framing is redone as needed. Server-sent events are sent as soon as each one is **complete** and
+  its type has been checked. At the first event that is malformed, too large, or final, the stream
+  is frozen: nothing from its start on is sent before the `settle`. The end of the HTTP message is
+  held too, so a stream without a final event never looks complete before that. If too many bytes
+  are held back, the client's connection is broken, but the proxy keeps reading the response. A
+  parser reads a copy and never changes the bytes. It holds back only the **end** of a response
+  until its `settle`, and any `stop`, is synced: the whole last event of a stream (`message_stop`
+  or `error`), the last byte of any other body, or the headers if the body is empty. Everything
+  before that passes at once. So a client that waits for the end never sends its next request
+  before this charge and its stops count. If that sync fails, the end is never sent, and the
+  connection is aborted.
 - **Failures.** Before response headers: a DNS, TLS or connection failure gives a 502 `api_error`,
   and a timeout gives a 504 `timeout_error`. Neither sets `x-should-retry`, so the client's normal
   retries apply. After response headers, the client connection is aborted **without** a final
@@ -539,15 +551,15 @@ input_bound = min(body bytes + 20,000, CTX)      (CTX if the body holds any imag
 reserve     = input_bound x input price x 2 + max_tokens x output price
 ```
 
-The factor 2 is the one-hour cache write, the dearest input class. Long-context prices apply when
-`input_bound` is over a model's threshold. `CTX` bounds the input, and image and PDF tokens do not
-depend on the encoded size. Below `CTX`, the formula assumes at most one token per body byte;
-20,000 covers the tokens the API adds itself. Images and documents are found at any
-depth, `tool_result` content included. `M` is the reserve at `CTX` and the maximum output, for the
-dearest model the stage allows. This is conservative but **not a proven bound**. The only
-independent stop is a provider-side spending limit on a dedicated workspace, which the owner sets
-before the first `authorise` and records there, with the workspace settings. `count_tokens` is
-free and needs no reservation.
+The factor 2 is the one-hour cache write, the dearest input class. Above a model's long-context
+threshold, `input_bound` uses the larger of its two prices, so a larger request never reserves
+less. `CTX` bounds the input, and image and PDF tokens do not depend on the encoded size. Below
+`CTX`, the formula assumes at most one token per body byte; 20,000 covers the tokens the API adds
+itself. Images and documents are found at any depth, `tool_result` content included. `M` is the
+reserve at `CTX` and the maximum output, for the dearest model the stage allows. This is
+conservative but **not a proven bound**. The only independent stop is a provider-side spending
+limit on a dedicated workspace, which the owner sets before the first `authorise` and records
+there, with the workspace settings. `count_tokens` is free and needs no reservation.
 
 **Settle.** A response is `known` only if all of these hold:
 
@@ -555,29 +567,33 @@ free and needs no reservation.
   `message_delta`, a final `message_stop` and no `error` event.
 - **Usage:** for a stream, start from the usage in `message_start`. Each field that is present and
   not null in a `message_delta` replaces the earlier value, because the counts are cumulative. The
-  result needs `input_tokens` and `output_tokens` as non-negative integers. Cache counts must be
-  such integers, or absent or null (then 0).
+  result needs `input_tokens` and `output_tokens` as integers from 0 to 1,000,000,000, and at least
+  one `message_delta` must give a valid `output_tokens`, because `message_start` has only its first
+  value. Cache counts must be such integers, or absent or null (then 0).
 - **Model:** the response model is in the policy's list of response ids for the requested model.
   The list holds exact ids only. It starts with the requested id; others are added in a reviewed
   commit.
 - **Iterations:** if `usage.iterations` is present, every entry has the type `message`. Each token
   class sums to its top-level count. The top-level counts are then priced **once**; the entries
   are only a check.
-- **Cache split:** if there are cache writes, the 5-minute and 1-hour counts are both present and
-  add up to them. Otherwise their price is unclear.
+- **Cache split:** if the total or any count of the split is not 0, the 5-minute and 1-hour counts
+  are both there and add up to the total, and there are no others. Otherwise their price is
+  unclear.
 - **No server tools:** all `server_tool_use` counts are absent or 0.
 - **Location:** `usage.inference_geo` is absent, null, or in the policy's list of values at the
   standard price. That list starts with `global`.
 
-The price comes from `message_cost_usd` for the requested model.
+The price comes from the exact `PRICE_TABLE` entry of the requested model (never from a prefix),
+with decimal arithmetic, and the amount is rounded up once. `message_cost_usd` is not used: it
+counts invalid values as 0 and uses floats. A test compares the two for valid counts.
 
  
 
 | What happened | Charge |
 |---|---|
 | A `known` response | its list price (`known`) |
-| A complete non-2xx response | $0 (`known`; an assumption, see D9) |
-| The location `us` (documented at 1.1 times the price), whatever else is wrong; this row comes first among the 2xx responses | the larger of 1.1 x the reservation and, if its usage can be priced, 1.1 x the list price (`estimated`), and stop `overcharge` |
+| A complete non-2xx response | $0 (`known`; an assumption, see D9). A provider spending stop also counts if the response is incomplete, as long as its error can be read in full (for a 402, always). Then the charge is the full reservation |
+| The location `us` (documented at 1.1 times the price), whatever else is wrong; this row comes first among the 2xx responses whose body has no encoding (an encoded body cannot be read). It also cannot be seen after a malformed or too large part of the response, which is an accepted limit: the charge is then the full reservation, and the next reconciliation checks it | the larger of 1.1 x the reservation and, if its usage can be priced, 1.1 x the list price (`estimated`), and stop `overcharge` |
 | Anything else: lost connection, timeout, `error` event, incomplete or unknown usage, another model or location, an encoded body, a crash or the drain deadline | the full reservation (`estimated`), without a stop |
 
 An `overcharge` or a provider spending stop is synced as `stop` **before** its `settle`, in the
@@ -884,9 +900,10 @@ It is never sent around the proxy.
 
 **Rehearsal id.** One per stage and arm: the sha256 over the names and contents of
 
-- `bench/proxy.py`, `budget.py`, `budget_log.py`, `backends.py`, `leak.py`, `streamjson.py` (with the price table),
-  `classify.py`, `liveness.py`, the values of `RunSettings` (`bench/scheduler.py`), `arms.py`,
-  `arms.toml`, `patch.py`, `prompt.md`, `container/entry.sh`, and the stage's resolved policy (D3);
+- `bench/proxy.py`, `proxy_policy.py`, `proxy_meter.py`, `budget.py`, `budget_log.py`,
+  `backends.py`, `leak.py`, `streamjson.py` (with the price table), `classify.py`, `liveness.py`,
+  the values of `RunSettings` (`bench/scheduler.py`), `arms.py`, `arms.toml`, `patch.py`,
+  `prompt.md`, `container/entry.sh`, and the stage's resolved policy (D3);
 - the code, the fake API script and the checks of the rehearsal (`bench/rehearse.py` and its
   fixtures);
 - the toolchain with its `pins.json` (Claude Code version and arm pins), the arm's template, the
