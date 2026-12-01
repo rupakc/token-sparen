@@ -423,15 +423,15 @@ def _check_body(policy: Policy, raw: bytes, count_tokens: bool) -> Accepted:
         model=model,
         max_tokens=max_tokens,
         media=content.media,
-        fields=_short(doc),
-        tool_types=_short(t for t in tools if isinstance(t, str)),
-        context_edits=_short(edits),
-        content_types=_short(content.types),
+        fields=short_names(doc),
+        tool_types=short_names(t for t in tools if isinstance(t, str)),
+        context_edits=short_names(edits),
+        content_types=short_names(content.types),
         expanded=_expanded(doc.get("tools", []), content.references),
     )
 
 
-def _short(names: Iterable[str]) -> frozenset[str]:
+def short_names(names: Iterable[str]) -> frozenset[str]:
     """The names; a long one becomes a short hash, because records have a size limit. So does
     one that looks like such a hash, so that different names stay different."""
     return frozenset(

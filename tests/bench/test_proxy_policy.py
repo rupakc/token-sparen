@@ -1169,3 +1169,16 @@ def test_resource_errors_are_refusals(
     with pytest.raises(pp.BodyRefused) as err:
         check(policy, json.dumps(body()).encode())
     assert err.value.reason == "parse" and err.value.__context__ is None
+
+
+def test_short_names_hashes_long_or_hashlike_names() -> None:
+    short, long_name = "a.tool-1", "x" * (pp.MAX_NAME + 1)
+    out = pp.short_names([short, long_name, pp.HASHED + "deadbeef"])
+    assert short in out  # a short, ordinary name is kept verbatim
+    hashed = out - {short}
+    assert all(h.startswith(pp.HASHED) for h in hashed)  # long and hash-like both hashed
+    assert len(out) == 3 and pp.short_names([short]) == frozenset({short})
+    # an exactly-MAX_NAME name is still verbatim; one over is hashed and stays distinct
+    edge = "y" * pp.MAX_NAME
+    assert pp.short_names([edge]) == frozenset({edge})
+    assert pp.short_names([long_name]) != pp.short_names([long_name + "z"])
