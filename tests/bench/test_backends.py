@@ -675,11 +675,14 @@ def _entry_env(tmp_path: Path, scenario: str, timeout_rc: int) -> tuple[dict[str
         "exit $rc\n",
         encoding="utf-8",
     )
-    # the fake claude records whether the token reached its own environment
+    # the fake claude records which credential variables reached its own environment
     fake_claude = bindir / "claude"
     seen = root / "agent-token-seen"
     fake_claude.write_text(
-        f'#!/bin/sh\nprintf %s "${{CLAUDE_CODE_OAUTH_TOKEN:+set}}" > "{seen}"\n'
+        "#!/bin/sh\n"
+        f'printf "key=%s base=%s oauth=%s auth=%s" "${{ANTHROPIC_API_KEY:-}}" '
+        f'"${{ANTHROPIC_BASE_URL:-}}" "${{CLAUDE_CODE_OAUTH_TOKEN:-}}" '
+        f'"${{ANTHROPIC_AUTH_TOKEN:-}}" > "{seen}"\n'
         f'exec "{sys.executable}" -I "{tk.FAKE_DIR / "agent.py"}" "$@"\n',
         encoding="utf-8",
     )
@@ -705,6 +708,8 @@ def _entry_env(tmp_path: Path, scenario: str, timeout_rc: int) -> tuple[dict[str
         "TSB_STATE_PATHS": ".token-sparen\n.claude/projects\n.headroom/logs\n../escape\n",
         "TSB_FAKE_SCENARIO": scenario,
         "TSB_TOKEN_FILE": str(secret_dir / "token"),
+        "TSB_CREDENTIAL": "proxy",  # E4's credential mode (the secret stands in for the run token)
+        "TSB_PROXY_URL": "http://host.docker.internal:9",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
     }
@@ -738,8 +743,11 @@ def test_entry_script_timeout_keeps_patch_and_state(tmp_path: Path) -> None:
     home = tmp_path / "ctr" / "home"
     assert not (home / "escape").exists()
     assert json.loads((home / "mcp.json").read_text(encoding="utf-8")) == {"mcpServers": {}}
-    # the token reached the agent's own environment only (entry.sh never exports it)
-    assert (tmp_path / "ctr" / "agent-token-seen").read_text(encoding="utf-8") == "set"
+    # the run token + base URL reached the agent's own environment only (entry.sh never exports
+    # them to PID 1), and no inherited credential survived
+    assert (tmp_path / "ctr" / "agent-token-seen").read_text(encoding="utf-8") == (
+        f"key={SECRET} base=http://host.docker.internal:9 oauth= auth="
+    )
     assert "TSB_PATCH_TIMEOUT_S" in bk.ENTRY_SCRIPT.read_text(encoding="utf-8")
 
 
@@ -855,14 +863,15 @@ def test_p8_e4_argv_and_container_env_snapshot(
 
 
 @POSIX
-@pytest.mark.parametrize("token", [True, False])
-def test_p8_e4_agent_env_snapshot(tmp_path: Path, token: bool) -> None:
+@pytest.mark.parametrize("credential", ["proxy", "none"])
+def test_p8_e4_agent_env_snapshot(tmp_path: Path, credential: str) -> None:
     expected = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
     env, _ = _entry_env(tmp_path, "success", 0)
     env |= ENV_MARKS | {"CLAUDE_CODE_OAUTH_TOKEN": "stray-oauth"}
-    if not token:
+    if credential == "none":  # no credential: TSB_CREDENTIAL unset, no secret mount
+        env = {k: v for k, v in env.items() if k not in ("TSB_CREDENTIAL", "TSB_PROXY_URL")}
         Path(env["TSB_TOKEN_FILE"]).unlink()
-    assert agent_env(env, tmp_path) == expected["agent-env-token" if token else "agent-env-none"]
+    assert agent_env(env, tmp_path) == expected[f"agent-env-{credential}"]
 
 
 # --- the pilot's API key credential (pilot plan D3; P6) -----------------------------------
@@ -1065,3 +1074,45 @@ def test_refuse_networks_override() -> None:
     bk.refuse_networks_override({})  # no override: fine
     with pytest.raises(bk.BackendError):
         bk.refuse_networks_override({"baseline": "mynet"})
+
+
+@POSIX
+def test_entry_proxy_strips_inherited_credentials(tmp_path: Path) -> None:
+    env, out = _entry_env(tmp_path, "success", 0)
+    env = {
+        **env,
+        "ANTHROPIC_API_KEY": "inherited-key",
+        "ANTHROPIC_AUTH_TOKEN": "inherited-auth",
+        "CLAUDE_CODE_OAUTH_TOKEN": "inherited-oauth",
+    }
+    assert _entry(env, "claude", "-p", "fix", "--model", MODEL) == 0
+    seen = (tmp_path / "ctr" / "agent-token-seen").read_text(encoding="utf-8")
+    # the run token (the mounted secret) and base URL only; every inherited credential stripped
+    assert seen == f"key={SECRET} base=http://host.docker.internal:9 oauth= auth="
+
+
+@POSIX
+def test_entry_proxy_requires_proxy_url(tmp_path: Path) -> None:
+    env, out = _entry_env(tmp_path, "success", 0)
+    env = {k: v for k, v in env.items() if k != "TSB_PROXY_URL"}
+    assert _entry(env, "claude", "-p", "fix") == 4
+    assert not (tmp_path / "ctr" / "agent-token-seen").exists()
+
+
+@POSIX
+def test_entry_unknown_credential_aborts(tmp_path: Path) -> None:
+    env, out = _entry_env(tmp_path, "success", 0)
+    env = {**env, "TSB_CREDENTIAL": "bogus"}
+    assert _entry(env, "claude", "-p", "fix") == 4
+    assert not (tmp_path / "ctr" / "agent-token-seen").exists()
+
+
+@POSIX
+def test_entry_proxy_requires_a_secret(tmp_path: Path) -> None:
+    env, out = _entry_env(tmp_path, "success", 0)
+    secret = Path(env["TSB_TOKEN_FILE"])
+    secret.chmod(0o600)
+    secret.write_text("", encoding="utf-8")  # empty mounted secret
+    secret.chmod(0o400)
+    assert _entry(env, "claude", "-p", "fix") == 4
+    assert not (tmp_path / "ctr" / "agent-token-seen").exists()
