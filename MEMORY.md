@@ -2035,3 +2035,13 @@ and the two new issues they found.
   to have the compressor re-emit it. Not changed unilaterally (invariant wording = owner's call).
   The `SKILL.md` wording fix changes the plugin hash, so `main`'s plugin no longer equals the
   measured preview hash `7fe8ebd7…` (the preview pins commit c28cf7a; installs track `main`).
+- 2026-12-01 The E4 proxy server (part 2b) plan `docs/plans/2026-11-30-e4-proxy-server.md` and the
+  matching D4 spec corrections passed **four** cold reviews with no blockers (security,
+  protocol/concurrency, EGM gaps, and a confirmation). All majors and the correctness-relevant
+  minors are folded in: widened TLS env-var refusal + a trust-boundary note (host/scheduler trusted,
+  refusals are defence-in-depth); a full-string key match that rejects CR/LF; interim-`1xx`
+  (`103 Early Hints`) handling; `Limits.max_event`; `limits.read` wired to the upstream idle;
+  `204`/`304` framing; the `short_names` rename owning `proxy_policy.py`; a record-mode `Observed`
+  capture spec; the D3 token restatement. Implementation (Tasks 1-4, test-first) may start; the code
+  lands under `feat(bench): HTTP server and spending gate of the E4 proxy` after its own mutation +
+  drift + code-review + full checks. 2b adds only `bench/` code and does not change the plugin hash.

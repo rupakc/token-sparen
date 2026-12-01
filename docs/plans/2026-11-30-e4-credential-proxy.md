@@ -68,11 +68,13 @@ that injects the user's own token. The pilot's approval and budget do not carry 
 
 ### D1. Topology and lifecycle
 
-- New modules, standard library only: `bench/proxy.py` (HTTP), `bench/proxy_policy.py` (policy,
-  body checks and reservations), `bench/proxy_meter.py` (charges), `bench/budget_log.py` (the
-  journal's bytes) and `bench/budget.py` (its rules and arithmetic). They import only `streamjson`
-  and `jsonstore` from outside, so the pilot's import test still holds. `bench/ledger.py` does not
-  change its file handling: the journal has its own writer and reader (D5).
+- New modules, standard library only: `bench/proxy.py` (listener and forwarding),
+  `bench/proxy_wire.py` (strict HTTP), `bench/proxy_gate.py` (admission, charges and stops of one
+  run), `bench/proxy_policy.py` (policy, body checks and reservations), `bench/proxy_meter.py`
+  (charges), `bench/budget_log.py` (the journal's bytes) and `bench/budget.py` (its rules and
+  arithmetic). They import only `streamjson` and `jsonstore` from outside, so the pilot's import
+  test still holds. `bench/ledger.py` does not change its file handling: the journal has its own
+  writer and reader (D5).
 - `DockerBackend` gets a `ProxyFactory`. Its `open(req)` returns a session with `url`, `run_token`,
   `secret` (for the leak scan), `revoke()` and `close() -> ProxyReport`. `RunOutcome` gains `proxy:
   ProxyReport | None` and `stops: tuple[StopReason, ...]` (D6). It has all the run's stops in
@@ -300,10 +302,22 @@ answer from this section while the token is valid. It is not a probe, nor an ans
 
 ### D4. Forwarding
 
-- The only upstream is `https://api.anthropic.com:443`, through `http.client` with
-  `ssl.create_default_context()`. The proxy ignores proxy variables, follows no redirects and never
-  retries. Claude Code's retries are new requests with their own reservations. Only an in-process
-  constructor argument can replace the upstream (tests and R1); the CLI and environment cannot.
+- The only upstream is `https://api.anthropic.com:443`, with `ssl.create_default_context()` and the
+  proxy's own strict HTTP parser. It does not use `http.client`, which accepts some cut-off bodies
+  as complete and can reconnect by itself. The TLS key log is turned off, and the proxy refuses to
+  start under TLS if `SSLKEYLOGFILE`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF` or
+  `OPENSSL_MODULES` is set: the first enables key logging, the next two change which certificates
+  are trusted, and the last two can load a configuration, provider or engine that alters trust or
+  crypto. **Trust boundary:** the host and the scheduler process are trusted (the key is in their
+  memory and in `--key-file`); the proxy defends against the agent's container code, which reaches
+  it only over loopback HTTP. These environment refusals and reading no environment for the upstream
+  are defence-in-depth against misconfiguration and container code, not an isolation boundary
+  against same-user host code, which could read the key file or the process memory directly. Only
+  the thread that owns a TLS socket may call its methods or close it. Other threads only shut down
+  the socket below it, because Python's `SSLSocket.shutdown` turns the encryption off first. The
+  proxy ignores proxy variables, follows no redirects and never retries. Claude Code's retries are
+  new requests with their own reservations. Only an in-process constructor argument can replace the
+  upstream (tests and R1); the CLI and environment cannot.
 - **Admission.** At most 4 `/v1/messages` requests are in flight per run. One critical section
   checks that the token is not revoked, the client is still connected, no stop is set, no limit has
   been hit, a slot is free and the reservation fits (D5), and then syncs the reservation. A request
@@ -339,7 +353,9 @@ answer from this section while the token is valid. It is not a probe, nor an ans
   `invalid_request_error`. These 503 and 400 answers set `x-should-retry: false`. The response that
   caused a stop is still passed on unchanged.
 - If the client disconnects, the proxy keeps reading upstream to get the final usage, until the
-  drain deadline (D1). Connecting times out after 30 s, and a read after 600 s without data.
+  drain deadline (D1). Connecting (TCP and TLS together, for all addresses) times out after 30 s,
+  and a read after 600 s without data. The name lookup before it has only the time limit of the
+  operating system.
 - The proxy never logs or stores headers, bodies or exception text. It keeps counts, model ids,
   beta names, usage and costs, reason codes and timings. The server's default request logging and
   tracebacks are turned off.
