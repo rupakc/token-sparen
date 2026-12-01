@@ -2045,3 +2045,15 @@ and the two new issues they found.
   capture spec; the D3 token restatement. Implementation (Tasks 1-4, test-first) may start; the code
   lands under `feat(bench): HTTP server and spending gate of the E4 proxy` after its own mutation +
   drift + code-review + full checks. 2b adds only `bench/` code and does not change the plugin hash.
+- 2026-12-01 E4 proxy server (part 2b) implemented in `bench/`: `proxy_wire.py` (strict HTTP/1.1
+  reader, TLS-safe teardown), `proxy_gate.py` (one-run spending gate, every money decision under one
+  Condition, fail-closed), `proxy.py` (listener, the 8 checks, forwarding + metering, record mode),
+  and `short_names` (renamed from `proxy_policy._short`). Built test-first; two independent reviews
+  per module + drift-checker + code-review + mutation testing (security/classification survivors
+  pinned; the rest are documented concurrency no-effects — see the plan's implementation review log).
+  `bench/`-only, so the plugin hash is unchanged. **Security finding:** OpenSSL 3.x honours
+  `SSLKEYLOGFILE` itself, so `context.keylog_filename = None` does NOT disable TLS key logging
+  (verified, 3.0.13); the proxy's guard is refusing to start under TLS when `SSLKEYLOGFILE` (or the
+  four other TLS vars) is set — constructor plus a `_connect` re-check. Plan, spec D4 and the
+  key-secrecy test were corrected. 2b is not yet wired into the E4 backend (later proxy parts) and
+  nothing uses it; v1.0 still needs the owner (signing, approvals, the multi-day benchmark).

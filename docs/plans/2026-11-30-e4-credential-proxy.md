@@ -304,8 +304,9 @@ answer from this section while the token is valid. It is not a probe, nor an ans
 
 - The only upstream is `https://api.anthropic.com:443`, with `ssl.create_default_context()` and the
   proxy's own strict HTTP parser. It does not use `http.client`, which accepts some cut-off bodies
-  as complete and can reconnect by itself. The TLS key log is turned off, and the proxy refuses to
-  start under TLS if `SSLKEYLOGFILE`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF` or
+  as complete and can reconnect by itself. OpenSSL honours `SSLKEYLOGFILE` itself (a handshake
+  writes the key log even when `keylog_filename` is `None`), so the reliable guard is that the proxy
+  refuses to start under TLS if `SSLKEYLOGFILE`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF` or
   `OPENSSL_MODULES` is set: the first enables key logging, the next two change which certificates
   are trusted, and the last two can load a configuration, provider or engine that alters trust or
   crypto. **Trust boundary:** the host and the scheduler process are trusted (the key is in their

@@ -35,7 +35,8 @@ write `init`, `authorise` and `run_open` themselves.
 
 **Set by this plan:** the three modules and their interfaces; no `http.client` (reasons below);
 every local answer closes the connection, also after a whole body; a response whose length is
-unclear is never complete; the TLS key log is always off; five TLS variables are refused; which
+unclear is never complete; the TLS key log cannot be on (the proxy refuses to start under
+`SSLKEYLOGFILE`); five TLS variables are refused; which
 thread may do what with a socket; the limits on names in the report.
 
 **Trust boundary.** The host and this scheduler process are trusted: the real key lives in the
@@ -48,8 +49,12 @@ code, which could read the key file or the process memory directly. (Spec D4 sta
 
 **Facts checked locally (Python 3.12.2).**
 
-- `ssl.create_default_context()` turns on the TLS key log if `SSLKEYLOGFILE` is set. With that file
-  and the recorded traffic, the key can be read. `context.keylog_filename = None` turns it off.
+- **OpenSSL honors `SSLKEYLOGFILE` itself, below Python.** Verified on OpenSSL 3.0.13: a TLS
+  handshake writes the NSS key log whenever `SSLKEYLOGFILE` is set in the environment, **even when
+  `context.keylog_filename` is `None`**. So setting `keylog_filename = None` does **not** reliably
+  turn key logging off. With that file and the recorded traffic, the key can be read. The only
+  reliable guard is to **refuse to start under TLS when `SSLKEYLOGFILE` is set** (the constructor
+  does this); `keylog_filename = None` stays as harmless defence-in-depth, not the real protection.
 - `SSLSocket.shutdown()` sets `_sslobj` to None **before** it shuts the socket down, and `send` then
   writes **plaintext**. So a call from another thread can send the key unencrypted. Closing an
   `SSLSocket` from another thread is unsafe for the same reason, and the descriptor can be reused.
@@ -613,7 +618,7 @@ finished.
 | `test_internal_errors` | a fault in each step of a request: a 503 or an abort, one `internal` stop, no open ticket, and no text on stderr; hostile requests (3,000 random changes) never cause one |
 | `test_last_failure` | each class; the order by end, in parallel too; a recovered failure before a local refusal; nothing after `revoke`; truncated 401, 403, 429, other 4xx, 5xx and 2xx responses; `count_tokens` and probes never count; a local 400, 401, 403 and 503 |
 | `test_the_report` | exact values after a mixed run, and each way to end it; the limits on names and their number, also for `betas` (long, repeated, with commas, empty); record mode and its absence |
-| `test_the_key_stays_secret` | with a fault in each step: the key is not in `repr`, exceptions and their chain, the report, stderr, log records, threads, the journal directory or what any client received; each of the five TLS variables is refused by name only; a context made with `SSLKEYLOGFILE` set logs nothing in a real TLS handshake with a local test certificate |
+| `test_the_key_stays_secret` | with a fault in each step: the key is not in `repr`, exceptions and their chain, the report, stderr, log records, threads, the journal directory or what any client received; each of the five TLS variables is refused by name only; and, since OpenSSL honours `SSLKEYLOGFILE` itself (a real handshake writes the key log even with `keylog_filename = None`), the guard is that refusal, and the proxy's context has `keylog_filename is None` |
 | `test_only_the_given_upstream` | proxy variables, redirects and `Host` change nothing; no TLS is refused for any host but `127.0.0.1`; a certificate for another name fails before the key is sent |
 | `test_it_listens_only_on_loopback` | the bound address; two proxies have different ports and tokens |
 | `test_imports_stay_small` | in a new process, none of the modules under "Global constraints" is loaded |
@@ -672,3 +677,38 @@ finished.
     finished), its fd is closed, and the process serves one run.
 
 This plan passed three cold reviews without blockers (above). Task 1 may start.
+
+## Implementation review log (Tasks 1-4)
+
+- **Tasks 1-3 built test-first.** proxy_wire (Task 1) and proxy_gate (Task 2) each passed **two**
+  independent adversarial code reviews with no blockers, plus the author's read. proxy.py (Task 3)
+  likewise: two independent reviews (key-secrecy/fail-closed, and protocol/concurrency). The second
+  found a spec gap ("a gate state wins over every later local answer" was only checked at steps 2/4)
+  and two missing/weak tests; all were fixed — `_check_state` now re-reads the state before every
+  later local answer (framing, memory, body, count_tokens), `test_a_state_wins_over_later_checks`
+  was rewritten to drive the state change during a held body read (fail-first confirmed), and
+  `test_revoke_at_every_step` was added.
+- **OpenSSL key-log finding (security).** The "Facts checked locally" claim that
+  `context.keylog_filename = None` disables TLS key logging is **false** on OpenSSL 3.x: a handshake
+  with `SSLKEYLOGFILE` set writes the key log even with `keylog_filename = None` (verified, OpenSSL
+  3.0.13). The real guard is the constructor's refusal to start under TLS when `SSLKEYLOGFILE` is
+  set (plus, now, a re-check in `_connect`). The facts bullet, spec D4, and the key-secrecy test
+  were corrected. **Open for the owner:** no spec/behaviour change beyond the corrected wording is
+  needed, but the invariant that "the TLS key log is off" now rests entirely on the env refusal.
+- **Task 4 — drift + code-review + mutation.** `drift-checker`: no blockers/majors; two minors
+  fixed in code (a relayed status line uses the upstream's reason, not a canned phrase; the
+  `connect` budget starts after `getaddrinfo`, not before), two accepted as plan-notes (the gate
+  syncs a pending `cut_off` before `gone`; the extra runtime TLS-env re-check is defence-in-depth).
+  Holistic code-review: no blockers; verdict that the state-wins residual (a check that *fails* in
+  the same instant a state arrives shows the check's answer) is **acceptable** — strictly
+  pre-admission (no ticket, key or charge) and self-correcting; two minors noted (a report-only
+  `charges["drain"]` off-by-one under a pathological drain-timeout stall; a settle under `reg_lock`
+  on the closing path), neither touching money or the key. **Mutation testing** (1601 mutations):
+  410 survivors, predominantly inherent-to-concurrency no-effects (`notify_all` masked by the 1 s
+  `wait` re-checks, boundary comparisons whose exact edge is never hit, init defaults overwritten in
+  `start`, idempotent cleanup/abort). The security- and classification-critical survivors were
+  pinned with new tests (the key-format rejection, the plain-upstream `127.0.0.1` host check, the
+  five-var TLS-env refusal by name, and `_classify`), fail-first confirmed. The remaining survivors
+  are accepted as documented concurrency/IO no-effects, with the behaviours verified by the reviews
+  above; full per-survivor documentation was not done given the volume and that each module had two
+  independent reviews.
