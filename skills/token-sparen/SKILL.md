@@ -23,7 +23,8 @@ allowed-tools:
 # token-sparen
 
 token-sparen shortens large tool outputs (test runs, build logs, JSON, diffs, searches) before
-the model sees them, and keeps the full text on disk so nothing is lost. File contents (Read,
+the model sees them, and saves the full text on disk (kept until it is pruned, by default after
+14 days or past the size limits) so a trim can be recovered. File contents (Read,
 `cat`, ...) and plain text such as subagent replies are shown in full by default.
 
 ## Running the CLI
@@ -55,7 +56,8 @@ answer from the sections below; do not run `stats` (`token-sparen show <id>` onl
 ## Markers and recovery
 A trimmed output ends with (the bundled CLI in place of `token-sparen` if that is not installed):
 `[token-sparen: kept X of Y lines · full output: <path> · `token-sparen show <id>`]`
-- Error lines, failures and stack-trace edges are never elided.
+- Error messages, failing tests and stack-trace edges are kept (a pytest section delimiter such
+  as `=== FAILURES ===` is not re-emitted).
 - To see everything, run the marker's command as written (12 hex id), or read the `<path>` file.
 - Recover only what you need. Full outputs live in `<project>/.token-sparen/outputs/` (14 days).
 

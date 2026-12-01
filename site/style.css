@@ -108,7 +108,7 @@ legend { padding: 0; margin-bottom: 0.35rem; font-weight: 600; }
   .fold[open] > div { animation: unfold 0.3s ease-out; transform-origin: top; }
   #lab circle { transition: cx 0.45s ease-out; }
   progress::-webkit-progress-value { transition: inline-size 0.4s; }
-  .play .steps li { animation: crease 0.3s ease-out backwards; }
+  .play .steps li { animation: creaseY 0.3s ease-out backwards; }
   .play .steps li:nth-child(2) { animation-delay: 0.1s; }
   .play .steps li:nth-child(3) { animation-delay: 0.2s; }
   .play .steps li:nth-child(4) { animation-delay: 0.3s; }
@@ -116,10 +116,12 @@ legend { padding: 0; margin-bottom: 0.35rem; font-weight: 600; }
   .play .steps li:nth-child(6) { animation-delay: 0.5s; }
 }
 @keyframes crease { from { transform: perspective(40rem) scaleY(2.6) rotateX(-55deg); opacity: 0.3; } }
+/* steps fold vertically only (no 3D projection, so no transient horizontal overflow on phones) */
+@keyframes creaseY { from { transform: scaleY(2.2); opacity: 0.3; } }
 @keyframes unfold { from { transform: perspective(40rem) rotateX(-70deg); opacity: 0; } }
 
 .steps { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); list-style-position: inside; margin: 1rem 0; padding: 0; }
-.steps li { padding: 1rem; background: var(--sheet); border-right: 2px dashed var(--line); transform-origin: left; }
+.steps li { padding: 1rem; background: var(--sheet); border-right: 2px dashed var(--line); transform-origin: top; }
 .steps li:nth-child(even) { background: var(--bar); }
 .steps li:last-child { border-right: 0; }
 .steps strong { font-family: var(--slab); }

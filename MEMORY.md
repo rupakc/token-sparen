@@ -2019,8 +2019,19 @@ and the two new issues they found.
   come from the real code on synthetic samples, and the planned savings explorer waits for E4. The
   comparison covers approaches only, from READMEs pinned to a commit (read 2026-12-01).
   Plan: `docs/plans/2026-12-01-preview-site.md`.
-- 2026-12-01 Known issue, not fixed yet because a fix changes the measured plugin hash: the
-  test-report compressor drops the `=== FAILURES ===` heading, which `is_error_line` matches. This
-  breaks "never elide error lines" (error messages and failing tests are kept). The same applies to
-  the "nothing is lost" and "never elided" wording in `skills/token-sparen/SKILL.md`. The README and
-  `docs/user` are already corrected. Fix both with the next plugin change.
+- 2026-12-01 Resolved (was flagged as a bug; it is intended behaviour). The test-report compressor
+  reconstructs a clean `summary → failures → FAILED-lines` layout and deliberately does **not**
+  re-emit the pytest `=== FAILURES ===`/`=== ERRORS ===` section *delimiter*
+  (`test_pytest_section_headers_not_reemitted`, and `_errors_survive` exempts it). Every failing
+  test, assertion `E`-line and `FAILED` summary line is kept, so no actionable error content is
+  lost. The delimiter only matches `is_error_line` because it contains the substring "FAILURES".
+  Decision: do not re-emit the delimiter and do not touch `is_error_line` (a core function used by
+  five compressors + the recovery scanner, with a byte-level twin) for a decorative line. Docs
+  corrected to match (README, `docs/user`, and now `skills/token-sparen/SKILL.md`: error messages
+  and failing tests are kept, the delimiter is not re-emitted; "nothing is lost" → recoverable
+  until pruned). **Open for the owner:** CLAUDE.md's invariant "never elide error lines
+  (`is_error_line` …)" reads literally against this delimiter; decide whether to add a one-line
+  clarification that a bare `=+ FAILURES/ERRORS =+` delimiter is not an error line for that rule, or
+  to have the compressor re-emit it. Not changed unilaterally (invariant wording = owner's call).
+  The `SKILL.md` wording fix changes the plugin hash, so `main`'s plugin no longer equals the
+  measured preview hash `7fe8ebd7…` (the preview pins commit c28cf7a; installs track `main`).
