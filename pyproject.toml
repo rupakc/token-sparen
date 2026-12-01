@@ -14,7 +14,7 @@ authors = [{ name = "Rupak Chakraborty" }]
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-cov", "hypothesis", "ruff", "mypy", "build", "twine", "setuptools>=77"]
+dev = ["pytest", "pytest-cov", "hypothesis", "trustme", "ruff", "mypy", "build", "twine", "setuptools>=77"]
 # docs-only: builds the static site (scripts/build_site.py); never a runtime dependency
 docs = ["Markdown==3.10.2"]
 
