@@ -969,3 +969,50 @@ def test_p6_entry_aborts_before_the_agent(tmp_path: Path, case: str) -> None:
     assert _entry(env, "claude", "-p", "fix", "--model", MODEL) == 4
     assert not (out / "exit.json").exists() and not (out / "stream.jsonl").exists()
     assert not (tmp_path / "ctr" / "agent-token-seen").exists()
+
+
+# --- RunOutcome proxy/stops fields (E4 proxy backend, Task 2) --------------------------------
+def _proxy_report(**kw: Any) -> Any:
+    from bench.proxy import ProxyReport
+
+    base: dict[str, Any] = dict(
+        run_id="r",
+        known=0,
+        estimated=0,
+        cap_hit=False,
+        cut_off=None,
+        stops=(),
+        requests=0,
+        successes=0,
+        last_failure=None,
+        refusals={},
+        probes=0,
+        charges={},
+        betas=frozenset(),
+        betas_overflow=False,
+        observed=None,
+    )
+    base.update(kw)
+    return ProxyReport(**base)
+
+
+def test_run_outcome_carries_proxy_and_ordered_stops() -> None:
+    report = _proxy_report(known=10)
+    stops = (bk.StopReason("internal"), bk.StopReason("key_leak", fingerprint="abcd1234ef567890"))
+    oc = bk.RunOutcome(
+        status=("ok", ""),
+        metrics=None,
+        patch="",
+        state_out=None,
+        wall_s=1.0,
+        proxy=report,
+        stops=stops,
+    )
+    assert oc.proxy is report
+    assert oc.stops[0].reason == "internal" and oc.stops[0].fingerprint is None
+    assert oc.stops[1].reason == "key_leak" and oc.stops[1].fingerprint == "abcd1234ef567890"
+
+
+def test_run_outcome_defaults_have_no_proxy_or_stops() -> None:
+    oc = bk.RunOutcome(status=("ok", ""), metrics=None, patch="", state_out=None, wall_s=0.0)
+    assert oc.proxy is None and oc.stops == ()

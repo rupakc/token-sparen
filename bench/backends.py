@@ -64,6 +64,7 @@ from bench.isolation import isolated_env, make_isolated_dirs
 from bench.leak import API_KEY_ENV, TOKEN_ENV, quarantine, scan_for_token, token_from_env
 from bench.liveness import LIVENESS_PATHS, is_live
 from bench.patch import PATCH_FILE, PatchError, extract_patch, git_runner, write_patch_file
+from bench.proxy import ProxyReport
 from bench.streamjson import RunMetrics, parse_stream, with_overhead
 from bench.tasks import BENCH_DIR, FAKE_BASE_COMMIT, FAKE_DIR, Task, make_fake_repo
 
@@ -148,6 +149,15 @@ class RunRequest:
 
 
 @dataclass(frozen=True)
+class StopReason:
+    """A campaign stop found during a run (D6). ``reason`` is one of ``budget.STOP_REASONS``;
+    ``fingerprint`` is set only for the retiring reasons (``key_leak``/``unscanned``)."""
+
+    reason: str
+    fingerprint: str | None = None
+
+
+@dataclass(frozen=True)
 class RunOutcome:
     status: RunStatus
     metrics: RunMetrics | None
@@ -155,6 +165,10 @@ class RunOutcome:
     state_out: Path | None  # set only for a graded outcome (ok / agent_fail): promotable
     wall_s: float
     problems: list[str] = field(default_factory=list)
+    # E4 proxy (D6): the in-memory report of the run's proxy, and every stop in journal order
+    # (the proxy's first, then the leak scan's, which the backend appends). None for non-proxy runs.
+    proxy: ProxyReport | None = None
+    stops: tuple[StopReason, ...] = ()
 
 
 class Backend(Protocol):
