@@ -344,7 +344,7 @@ class Limits:  # all limits of D3 and D4, with the spec's values as defaults
     in_flight: int = 4
     count_tokens: int = 2
     body_memory: int = 128 * 1024 * 1024
-    max_event: int = MAX_EVENT  # proxy_meter.MAX_EVENT (16 MiB); more held-back bytes abort the client
+    max_event: int = MAX_EVENT  # proxy_meter.MAX_EVENT = 16 MiB
     connect: float = 30.0
     read: float = 600.0
     wire: Timeouts = Timeouts()
