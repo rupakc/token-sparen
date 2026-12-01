@@ -1016,3 +1016,52 @@ def test_run_outcome_carries_proxy_and_ordered_stops() -> None:
 def test_run_outcome_defaults_have_no_proxy_or_stops() -> None:
     oc = bk.RunOutcome(status=("ok", ""), metrics=None, patch="", state_out=None, wall_s=0.0)
     assert oc.proxy is None and oc.stops == ()
+
+
+# --- host_check / refuse_networks_override (E4 proxy backend, Task 4b) -----------------------
+def _host_runner(context: str, info: str) -> Any:
+    def run(argv: list[str], env: Any, timeout: Any) -> subprocess.CompletedProcess[str]:
+        out = {"context": context, "info": info}[argv[1]]
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    return run
+
+
+def test_host_check_passes_on_macos_docker_desktop_unix(monkeypatch: Any) -> None:
+    monkeypatch.setattr(bk.platform, "system", lambda: "Darwin")
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    bk.host_check(_host_runner("unix:///var/run/docker.sock\n", "Docker Desktop\n"))
+
+
+@pytest.mark.parametrize("sys_name", ["Linux", "Windows"])
+def test_host_check_refuses_non_macos(monkeypatch: Any, sys_name: str) -> None:
+    monkeypatch.setattr(bk.platform, "system", lambda: sys_name)
+    with pytest.raises(bk.BackendError):
+        bk.host_check(_host_runner("unix://x", "Docker Desktop"))
+
+
+def test_host_check_refuses_tcp_docker_host(monkeypatch: Any) -> None:
+    monkeypatch.setattr(bk.platform, "system", lambda: "Darwin")
+    monkeypatch.setenv("DOCKER_HOST", "tcp://1.2.3.4:2375")
+    with pytest.raises(bk.BackendError):
+        bk.host_check(_host_runner("unix://x", "Docker Desktop"))
+
+
+def test_host_check_refuses_non_unix_context(monkeypatch: Any) -> None:
+    monkeypatch.setattr(bk.platform, "system", lambda: "Darwin")
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    with pytest.raises(bk.BackendError):
+        bk.host_check(_host_runner("tcp://host:2375", "Docker Desktop"))
+
+
+def test_host_check_refuses_non_docker_desktop(monkeypatch: Any) -> None:
+    monkeypatch.setattr(bk.platform, "system", lambda: "Darwin")
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    with pytest.raises(bk.BackendError):
+        bk.host_check(_host_runner("unix://x", "Docker Engine - Community"))
+
+
+def test_refuse_networks_override() -> None:
+    bk.refuse_networks_override({})  # no override: fine
+    with pytest.raises(bk.BackendError):
+        bk.refuse_networks_override({"baseline": "mynet"})

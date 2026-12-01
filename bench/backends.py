@@ -46,6 +46,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -187,6 +188,37 @@ class ImageBackend(Backend, Protocol):
 
 def container_name(key_id: str, attempt: int) -> str:
     return "tsb-" + hashlib.sha256(key_id.encode("utf-8")).hexdigest()[:12] + f"-a{attempt}"
+
+
+def _host_probe(runner: Runner, *args: str) -> str:
+    proc = runner(["docker", *args], dict(os.environ), DOCKER_TIMEOUT_S)
+    if proc.returncode != 0:
+        raise BackendError(f"docker {args[0]} failed ({proc.returncode})")
+    return proc.stdout.strip()
+
+
+def host_check(runner: Runner) -> None:
+    """Refuse every host but macOS running Docker Desktop over a unix socket (spec D1). The proxy
+    binds ``127.0.0.1`` and the containers reach it at ``host.docker.internal``; only this topology
+    is validated. Called by ``run`` and by ``recover_open_run`` before either writes anything."""
+    if platform.system() != "Darwin":
+        raise BackendError("the E4 proxy runs on macOS only")
+    docker_host = os.environ.get("DOCKER_HOST", "")
+    if docker_host and not docker_host.startswith("unix://"):
+        raise BackendError("DOCKER_HOST must be unset or a unix:// socket for the E4 proxy")
+    endpoint = _host_probe(runner, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    if not endpoint.startswith("unix://"):
+        raise BackendError(f"the active Docker context must use a unix:// socket, not {endpoint!r}")
+    os_name = _host_probe(runner, "info", "--format", "{{.OperatingSystem}}")
+    if os_name != "Docker Desktop":
+        raise BackendError(f"the Docker daemon must be Docker Desktop, not {os_name!r}")
+
+
+def refuse_networks_override(networks: Mapping[str, str]) -> None:
+    """Proxy mode forbids per-arm docker network overrides (spec D1): every arm must use the
+    default bridge so ``host.docker.internal`` resolves to the host listener."""
+    if networks:
+        raise BackendError(f"proxy mode forbids per-arm network overrides: {sorted(networks)}")
 
 
 def fixed_env(max_turns: int) -> dict[str, str]:
