@@ -52,6 +52,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -59,13 +60,30 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from bench.arms import Arm, StateError, _copy_tree, _lstat_chain
+from bench.budget_log import JournalError
 from bench.classify import FROZEN_MOUNT, RunStatus, classify, verify_load
 from bench.freeze import FrozenPlugin, verify
 from bench.isolation import isolated_env, make_isolated_dirs
-from bench.leak import API_KEY_ENV, TOKEN_ENV, quarantine, scan_for_token, token_from_env
+from bench.leak import (
+    API_KEY_ENV,
+    TOKEN_ENV,
+    FullScan,
+    quarantine,
+    scan_for_key,
+    scan_for_token,
+    token_from_env,
+)
 from bench.liveness import LIVENESS_PATHS, is_live
 from bench.patch import PATCH_FILE, PatchError, extract_patch, git_runner, write_patch_file
 from bench.proxy import ProxyReport
+from bench.proxy_factory import (
+    OpenReq,
+    ProxyFactory,
+    ProxySession,
+    close_run,
+    write_run_stop,
+)
+from bench.proxy_gate import HandOver
 from bench.streamjson import RunMetrics, parse_stream, with_overhead
 from bench.tasks import BENCH_DIR, FAKE_BASE_COMMIT, FAKE_DIR, Task, make_fake_repo
 
@@ -111,11 +129,14 @@ CLIENT_ENV_KEYS = (
 # what the fake agent process may inherit from the host (it needs nothing else)
 _FAKE_BASE_KEYS = ("PATH", "SYSTEMROOT")
 
-Credential = Literal["oauth", "api-key"]
-CREDENTIAL_ENV = "TSB_CREDENTIAL"  # passed to the container only for "api-key"
+Credential = Literal["proxy", "api-key"] | None
+CREDENTIAL_ENV = "TSB_CREDENTIAL"  # passed to the container for "proxy" and "api-key"
+PROXY_URL_ENV = "TSB_PROXY_URL"  # loopback proxy URL (E4); entry.sh sets ANTHROPIC_BASE_URL from it
 # On Linux the scrub needs bubblewrap, which cannot run under the container's restrictions.
-# Owner decision 2026-11-30: off for the API-key pilot only (the agent's commands see the key).
+# Owner decision 2026-11-30: off for the API-key pilot; the E4 proxy only ever exposes the
+# revocable per-run token to the container, so the scrub buys nothing there either.
 API_KEY_ENV_OVERRIDES = {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0"}
+HANDOVER_EXIT = 13  # a hand-over behaves as a crash (spec D1); the CLI maps `HandOver` to this
 
 Runner = Callable[[list[str], Mapping[str, str], float | None], "subprocess.CompletedProcess[str]"]
 
@@ -416,17 +437,29 @@ def collect_outcome(
     oom_killed: bool,
     token: str,
     problems: list[str] | None = None,
+    proxy: ProxyReport | None = None,
+    stops: tuple[StopReason, ...] = (),
+    prescanned: bool = False,
+    leaked: bool = False,
 ) -> RunOutcome:
     """Turn a finished run directory into a `RunOutcome` (shared by both backends): leak scan
     first (a hit quarantines), then `audit_run_dir` (an unsafe output: ``infra_fail/load``,
-    nothing read), then the capped reads, metrics, load checks, liveness and `classify`."""
+    nothing read), then the capped reads, metrics, load checks, liveness and `classify`.
+
+    The E4 proxy path passes ``prescanned`` (the teardown already scanned the **real key** and
+    quarantined) with ``proxy``/``stops`` and a ``leaked`` flag, so no second scan runs here."""
     run_dir, arm = req.run_dir, req.arm
     notes = list(problems or [])
-    hits = scan_for_token([run_dir], token)
-    if hits:
-        quarantine(run_dir, hits, token)
-        notes.append("OAuth token found in the run outputs: run quarantined")
-        return RunOutcome(("infra_fail", "leak"), None, "", None, wall_s, notes)
+    if prescanned:
+        if leaked:
+            notes.append("key or other credential found in the run outputs: run quarantined")
+            return RunOutcome(("infra_fail", "leak"), None, "", None, wall_s, notes, proxy, stops)
+    else:
+        hits = scan_for_token([run_dir], token)
+        if hits:
+            quarantine(run_dir, hits, token)
+            notes.append("OAuth token found in the run outputs: run quarantined")
+            return RunOutcome(("infra_fail", "leak"), None, "", None, wall_s, notes, proxy, stops)
     if backstop_killed:
         notes.append(f"host backstop kill at timeout_s + {BACKSTOP_S} s")
     unsafe = audit_run_dir(run_dir)
@@ -439,7 +472,7 @@ def collect_outcome(
     except _UnsafeOutput as exc:
         bad: RunStatus = ("infra_fail", "docker" if backstop_killed or oom_killed else "load")
         notes.append(f"unsafe run outputs, nothing read: {exc}")
-        return RunOutcome(bad, None, "", None, wall_s, notes)
+        return RunOutcome(bad, None, "", None, wall_s, notes, proxy, stops)
     m: RunMetrics | None = None
     if stream_data is not None:
         # not splitlines(): JSON strings may hold raw U+0085, U+2028 and U+2029
@@ -479,7 +512,20 @@ def collect_outcome(
     if not backstop_killed and patch_data is not None:
         patch = patch_data.decode("utf-8", "surrogateescape")
     graded = status[0] in ("ok", "agent_fail")
-    return RunOutcome(status, m, patch, state_dir if graded else None, wall_s, notes)
+    return RunOutcome(status, m, patch, state_dir if graded else None, wall_s, notes, proxy, stops)
+
+
+def _leak_stop(scan: FullScan, fingerprint: str) -> tuple[str | None, str | None]:
+    """Map a teardown/recovery `FullScan` to a stop reason and the fingerprint it carries (spec
+    D2/D6): the key's own forms retire the key (``key_leak``); an unreadable path retires too
+    (``unscanned``); any other hit is ``other_leak`` and carries **no** fingerprint (no retire)."""
+    if scan.key_hit:
+        return "key_leak", fingerprint
+    if scan.unscanned:
+        return "unscanned", fingerprint
+    if scan.hits:
+        return "other_leak", None
+    return None, None
 
 
 # --- fake ----------------------------------------------------------------------------------
@@ -679,11 +725,15 @@ class DockerBackend:
         disk_path: Path | None = None,
         networks: Mapping[str, str] | None = None,
         secret_root: Path | None = None,
-        credential: Credential = "oauth",
+        credential: Credential = None,
+        factory: ProxyFactory | None = None,
     ) -> None:
-        if credential not in ("oauth", "api-key"):
+        if credential not in ("proxy", "api-key", None):
             raise BackendError(f"unknown credential kind {credential!r}")
+        if credential == "proxy" and factory is None:
+            raise BackendError("proxy credential needs a ProxyFactory")
         self.credential: Credential = credential
+        self._factory = factory
         # never from os.environ: only the mapping the caller passed in
         self._api_key = (environ or {}).get(API_KEY_ENV, "") if credential == "api-key" else ""
         self.toolchain, self.templates = toolchain, templates
@@ -791,7 +841,11 @@ class DockerBackend:
         return argv + build_claude_argv(req, mcp_path=CONTAINER_MCP)
 
     def run(self, req: RunRequest) -> RunOutcome:
-        if self.credential == "api-key" and not self._api_key:
+        if self.credential == "proxy":
+            return self._run_proxy(req)
+        if self.credential != "api-key":
+            raise BackendError("a run needs the 'proxy' (E4) or 'api-key' (pilot) credential")
+        if not self._api_key:
             raise BackendError(f"no {API_KEY_ENV} in the private environment mapping")
         refused = _missing_plugin(req)
         if refused is not None:
@@ -804,11 +858,8 @@ class DockerBackend:
             raise BackendError("another bench container is running (one container at a time)")
         _prepare_run_dir(req.run_dir)
         env = container_env(req)
-        if self.credential == "api-key":
-            token = self._api_key
-            env |= {CREDENTIAL_ENV: self.credential, **API_KEY_ENV_OVERRIDES}
-        else:
-            token = token_from_env(self._environ)
+        token = self._api_key
+        env |= {CREDENTIAL_ENV: self.credential, **API_KEY_ENV_OVERRIDES}
         secret = _write_secret(self.secret_root, token) if token else None
         try:
             argv = self.run_argv(req, name, env, secret)
@@ -838,3 +889,206 @@ class DockerBackend:
             token=token,
             problems=problems,
         )
+
+    # E4 proxy run (spec D1/D2/D6) ----------------------------------------------------------
+
+    def _run_proxy(self, req: RunRequest) -> RunOutcome:
+        """Run one container pointed at a per-run loopback proxy that holds the real key, then
+        always tear the run down (revoke → remove container → drain → settle → close → scan the
+        **real key** → stop → quarantine → ``run_close``). The key never enters the container:
+        only the per-attempt run token is mounted. A journal failure or an unconfirmable removal
+        hands the run over to recovery (`HandOver`, exit 13); an internal proxy/listener/secret
+        failure is torn down normally (not a hand-over)."""
+        host_check(self._runner)
+        refuse_networks_override(self.networks)
+        refused = _missing_plugin(req)
+        if refused is not None:
+            return refused
+        if not (self.templates / req.arm.name).is_dir():
+            raise BackendError(f"no config template for arm {req.arm.name}")
+        name = container_name(req.key_id, req.attempt)
+        self._remove_orphans(req.key_id, name)
+        if self._ids("ps", "-q", "--filter", "label=tsb.campaign"):
+            raise BackendError("another bench container is running (one container at a time)")
+        _prepare_run_dir(req.run_dir)
+        assert self._factory is not None  # guaranteed for credential == "proxy" by __init__
+        session = self._factory.open(
+            OpenReq(key_id=req.key_id, attempt=req.attempt, run_dir=req.run_dir)
+        )
+        # The session is open: from here every path (including an exception) tears it down.
+        return self._run_container_and_teardown(req, name, session)
+
+    def _run_container_and_teardown(
+        self, req: RunRequest, name: str, session: ProxySession
+    ) -> RunOutcome:
+        internal = False
+        problems: list[str] = []
+        started = wall_s = 0.0
+        docker_exit = 0
+        backstop = oom = False
+        secret: Path | None = None
+        try:
+            try:
+                if not session.started:  # the listener never bound: an internal error (D6 row 2)
+                    internal = True
+                    problems.append("the proxy listener did not start")
+                else:
+                    try:
+                        secret = _write_secret(self.secret_root, session.run_token)
+                    except OSError as exc:  # secret file: an internal error, torn down normally
+                        internal = True
+                        problems.append(f"the run-token secret file could not be written: {exc!r}")
+                if secret is not None:
+                    env = container_env(req)
+                    env |= {
+                        CREDENTIAL_ENV: "proxy",
+                        PROXY_URL_ENV: session.url,
+                        **API_KEY_ENV_OVERRIDES,
+                    }
+                    argv = self.run_argv(req, name, env, secret)
+                    started = time.time()
+                    backstop, docker_exit = self._docker_run_watched(argv, env, req, name, session)
+                    wall_s = time.time() - started  # wall_s ends when `docker run` returns (D1)
+                    oom = (
+                        self._docker(
+                            "inspect", "--format", "{{.State.OOMKilled}}", name
+                        ).stdout.strip()
+                        == "true"
+                    )  # noqa: E501
+                    if docker_exit not in (0, -9):
+                        problems.append(f"docker run exited {docker_exit}")
+            finally:
+                if secret is not None:
+                    _remove_secret(secret)
+        except Exception as exc:  # any other failure after open: infra_fail/docker, normal end (D1)
+            problems.append(f"the proxy run failed before teardown: {exc!r}")
+            docker_exit = docker_exit if docker_exit not in (0, -9) else 125
+        if session.failed.is_set():  # a journal failure during the run -> hand over (D1 105-116)
+            self._handover_abandon(session, name)
+            raise HandOver()
+        if internal:
+            session.mark_internal()  # idempotent internal stop, so the report carries it
+        return self._teardown(
+            req,
+            name,
+            session,
+            started=started,
+            wall_s=wall_s,
+            docker_exit=docker_exit,
+            backstop=backstop,
+            oom=oom,
+            problems=problems,
+        )
+
+    def _docker_run_watched(
+        self,
+        argv: list[str],
+        env: Mapping[str, str],
+        req: RunRequest,
+        name: str,
+        session: ProxySession,
+    ) -> tuple[bool, int]:
+        """Run the container while a watcher thread `docker kill`s it the moment the proxy's
+        journal fails (so the blocked `docker run` returns; the host backstop is the fallback)."""
+        stop_watch = threading.Event()
+        watcher = threading.Thread(
+            target=self._kill_on_failure, args=(session, name, stop_watch), daemon=True
+        )
+        watcher.start()
+        try:
+            proc = self._runner(argv, self._client_env(env), req.timeout_s + BACKSTOP_S)
+            return False, proc.returncode
+        except subprocess.TimeoutExpired:
+            self._docker("kill", name)  # the container, not only the client
+            return True, -9
+        finally:
+            stop_watch.set()
+            watcher.join(5.0)
+
+    def _kill_on_failure(
+        self, session: ProxySession, name: str, stop_watch: threading.Event
+    ) -> None:
+        while not stop_watch.wait(0.05):
+            if session.failed.is_set():
+                self._docker("kill", name)
+                return
+
+    def _handover_abandon(self, session: ProxySession, name: str) -> None:
+        """A journal-failure/unconfirmable-removal hand-over: close the listener and upstream
+        sockets, try to remove the container, then write **nothing** (no scan/stop/quarantine/
+        ``run_close``/``end``). The run dir stays as it is for recovery (spec D1 105-119)."""
+        session.revoke()
+        try:
+            session.close(drain=0.0)
+        except HandOver:
+            pass  # the journal is down; closing still shut the listener and the sockets
+        self._docker("rm", "-f", name)
+
+    def _teardown(
+        self,
+        req: RunRequest,
+        name: str,
+        session: ProxySession,
+        *,
+        started: float,
+        wall_s: float,
+        docker_exit: int,
+        backstop: bool,
+        oom: bool,
+        problems: list[str],
+    ) -> RunOutcome:
+        """revoke → remove container (confirmed) → drain/settle/close → scan the real key → stop →
+        quarantine → ``run_close`` → classify. A journal failure or an unconfirmable removal hands
+        over (exit 13, no ``run_close``); a leak stop or quarantine that fails after the scan hands
+        over too, leaving the still-leaked dir for recovery (spec D1)."""
+        session.revoke()
+        try:
+            self._remove_container_confirmed(req, name)
+        except (BackendError, HandOver):
+            self._handover_abandon(session, name)
+            raise HandOver() from None
+        try:
+            report = session.close()  # drain, settle open reservations in full, close the listener
+        except HandOver:
+            self._docker("rm", "-f", name)
+            raise HandOver() from None
+        scan = scan_for_key([req.run_dir], session.secret)  # the REAL key, in memory only
+        reason, fingerprint = _leak_stop(scan, session.fingerprint)
+        stops = tuple(StopReason(r) for r in report.stops)
+        if reason is not None:
+            try:
+                write_run_stop(session.budget, session.run_id, reason, fingerprint=fingerprint)
+            except (JournalError, HandOver):
+                raise HandOver() from None  # a leak stop that cannot be synced: hand over
+            try:
+                quarantine(req.run_dir, scan.hits, session.secret)
+            except OSError:
+                raise HandOver() from None  # quarantine failed: do NOT close_run; recovery finishes
+            stops += (StopReason(reason, fingerprint),)
+        try:
+            close_run(session.budget, session.run_id)
+        except (JournalError, HandOver):
+            raise HandOver() from None
+        return collect_outcome(
+            req,
+            started=started,
+            wall_s=wall_s,
+            docker_exit=docker_exit,
+            backstop_killed=backstop,
+            oom_killed=oom,
+            token="",
+            problems=problems,
+            proxy=report,
+            stops=stops,
+            prescanned=True,
+            leaked=reason is not None,
+        )
+
+    def _remove_container_confirmed(self, req: RunRequest, name: str) -> None:
+        """Remove the container and confirm with the daemon that none of this key/name is left;
+        a docker error, timeout or a survivor is an unconfirmable removal (`BackendError`)."""
+        self._docker("rm", "-f", name)
+        left = self._ids("ps", "-aq", "--filter", f"label=tsb.key={req.key_id}")
+        left += self._ids("ps", "-aq", "--filter", f"name=^/?{name}$")
+        if left:
+            raise BackendError(f"container removal of {name} could not be confirmed")

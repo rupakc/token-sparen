@@ -353,6 +353,11 @@ class Proxy:
         with self._reg_lock:
             self._abort_kind("count_tokens")
 
+    def internal(self) -> None:
+        """Record one internal stop for this run (idempotent); used by the backend when it routes
+        a listener/secret failure it detected. A no-op once the journal is down or finished."""
+        self._gate.internal()
+
     def close(self, drain: float = 120.0) -> ProxyReport:
         """Revoke, drain the open tickets, settle the rest, close, and return the report.
         `HandOver` if the journal is or goes down."""

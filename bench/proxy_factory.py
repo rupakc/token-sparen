@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from bench import budget as bd
@@ -120,9 +121,17 @@ class ProxySession:
     scan, and the run's identity for the stop/``run_close`` the backend writes after the scan."""
 
     def __init__(
-        self, proxy: Proxy, *, key: str, key_id: str, fingerprint: str, run_id: str
+        self,
+        proxy: Proxy,
+        *,
+        budget: Budget,
+        key: str,
+        key_id: str,
+        fingerprint: str,
+        run_id: str,
     ) -> None:
         self._proxy = proxy
+        self.budget = budget  # the backend writes the leak stop and ``run_close`` through it
         self.url = proxy.url  # "" if the listener failed to start (an internal error)
         self.run_token = proxy.run_token
         self.secret = key  # the real key, in memory only; never logged, written or reprd
@@ -134,11 +143,21 @@ class ProxySession:
     def started(self) -> bool:
         return bool(self.url)
 
+    @property
+    def failed(self) -> Event:
+        """The gate's event: set once the journal has failed and the run is being handed over."""
+        return self._proxy.failed
+
     def __repr__(self) -> str:  # never the secret
         return f"<ProxySession run={self.run_id!r} started={self.started}>"
 
     def revoke(self) -> None:
         self._proxy.revoke()
+
+    def mark_internal(self) -> None:
+        """Record one internal stop for this run (idempotent); the backend calls it when it routes
+        a listener/secret/proxy failure, so the stop lands in the journal and the report (D6)."""
+        self._proxy.internal()
 
     def close(self, drain: float = 120.0) -> ProxyReport:
         """Drain, settle open reservations, close the listener, return the report. Does **not**
@@ -224,5 +243,10 @@ class ProxyFactory:
         except StartFailed:
             pass  # internal error: the run is open (an internal stop was recorded); url stays ""
         return ProxySession(
-            proxy, key=self._key, key_id=req.key_id, fingerprint=fingerprint, run_id=run_id
+            proxy,
+            budget=self._budget,
+            key=self._key,
+            key_id=req.key_id,
+            fingerprint=fingerprint,
+            run_id=run_id,
         )

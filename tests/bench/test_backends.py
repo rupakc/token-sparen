@@ -21,9 +21,15 @@ import pytest
 
 from bench import arms as am
 from bench import backends as bk
+from bench import budget as bd
+from bench import budget_log as bl
 from bench import freeze as fz
 from bench import leak as lk
+from bench import proxy as px
+from bench import proxy_factory as pf
+from bench import proxy_policy as pp
 from bench import tasks as tk
+from bench.proxy_gate import HandOver
 
 SECRET = "sk-ant-oat01-" + "Q" * 40
 MODEL = "claude-sonnet-4-6"
@@ -242,6 +248,8 @@ def test_fake_backend_image_and_disk_contract(tmp_path: Path) -> None:
 
 
 def test_token_never_in_argv_or_files(tmp_path: Path, frozen: fz.FrozenPlugin) -> None:
+    # the fake backend still carries the OAuth token to the fake agent (Task 7 moves it to the
+    # proxy); the DockerBackend secret-file guarantees live in the api-key/proxy tests below.
     fake = _fake("success")
     req = _req(tmp_path, "token-sparen", frozen=frozen)
     out = fake.run(req)
@@ -249,30 +257,6 @@ def test_token_never_in_argv_or_files(tmp_path: Path, frozen: fz.FrozenPlugin) -
     assert fake.last_argv and not any(SECRET in a for a in fake.last_argv)
     assert "ANTHROPIC_API_KEY" not in fake.last_env_names
     assert lk.scan_for_token([req.run_dir], SECRET) == []
-
-    docker = FakeDocker(container=_container_success)
-    backend = _docker(tmp_path, docker)
-    dreq = _req(tmp_path, "token-sparen", frozen=frozen, tag="d")
-    assert backend.run(dreq).status == ("ok", "success")
-    argv, env, _ = docker.run_call()
-    assert not any(SECRET in a for a in argv)
-    names = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
-    assert names and all("=" not in n for n in names)
-    # never `-e`: the token is in no container config (docker inspect, PID 1's environ)
-    assert "CLAUDE_CODE_OAUTH_TOKEN" not in names and "CLAUDE_CODE_OAUTH_TOKEN" not in env
-    assert "ANTHROPIC_API_KEY" not in names and "ANTHROPIC_API_KEY" not in env
-    assert set(names) <= set(env)  # every name has its value in the client's explicit env
-    for call_argv, call_env, _ in docker.calls:  # run, inspect, rm, ps …
-        assert not any(SECRET in a for a in call_argv)
-        assert SECRET not in call_env.values()
-    # a read-only 0400 file outside the run dir, removed after the run
-    secret_src = dict(_mounts(argv))[bk.SECRET_MOUNT]
-    assert secret_src.endswith(":ro")
-    secret_dir = Path(secret_src.removesuffix(":ro"))
-    assert not secret_dir.is_relative_to(dreq.run_dir)
-    assert docker.secret_seen == (SECRET, 0o400 if os.name == "posix" else docker.secret_seen[1])
-    assert not secret_dir.exists()
-    assert lk.scan_for_token([dreq.run_dir], SECRET) == []
     entry = bk.ENTRY_SCRIPT.read_text(encoding="utf-8")
     assert "export CLAUDE_CODE_OAUTH_TOKEN" not in entry
 
@@ -316,6 +300,10 @@ class FakeDocker:
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append((list(argv), dict(env), timeout))
         assert argv[0] == "docker"
+        if argv[1] == "context":  # host_check: active context endpoint
+            return _cp(argv, "unix:///var/run/docker.sock\n")
+        if argv[1] == "info":  # host_check: daemon OS
+            return _cp(argv, "Docker Desktop\n")
         if argv[1] == "ps":
             label = argv[argv.index("--filter") + 1]
             if label.startswith("label=tsb.key="):
@@ -435,6 +423,7 @@ def _docker(tmp_path: Path, docker: FakeDocker, **kw: Any) -> bk.DockerBackend:
     for name in ("baseline", "token-sparen"):
         (templates / name / ".claude").mkdir(parents=True, exist_ok=True)
     toolchain.mkdir(exist_ok=True)
+    kw.setdefault("credential", "api-key")  # the container mechanics are credential-agnostic
     return bk.DockerBackend(toolchain, templates, runner=docker, environ=_env_base(), **kw)
 
 
@@ -791,8 +780,9 @@ def test_entry_script_success_and_symlinked_state_path(tmp_path: Path) -> None:
     assert (out / "stream.jsonl").read_text(encoding="utf-8").count('"type"') >= 3
 
 
-# --- E4 snapshots: the API-key pilot must not change them (pilot plan P8) ------------------
-# `fixtures/e4_snapshot.json` was captured from the code before the pilot existed.
+# --- E4 snapshots: pin the exact container command (pilot plan P8) -------------------------
+# `fixtures/e4_snapshot.json` pins the `api-key` pilot's docker command and the agent env for the
+# `proxy` (E4) and no-credential modes; recaptured when the OAuth path was removed (proxy backend).
 
 SNAPSHOT = Path(__file__).parent / "fixtures" / "e4_snapshot.json"
 ENV_MARKS = {"ANTHROPIC_API_KEY": "stray-key", "ANTHROPIC_AUTH_TOKEN": "stray-auth"}
@@ -1116,3 +1106,343 @@ def test_entry_proxy_requires_a_secret(tmp_path: Path) -> None:
     secret.chmod(0o400)
     assert _entry(env, "claude", "-p", "fix") == 4
     assert not (tmp_path / "ctr" / "agent-token-seen").exists()
+
+
+# --- E4 proxy run (Task 5): teardown, leak scan on the real key, hand-over -----------------
+
+PROXY_KEY = "sk-ant-api" + "A1b2C3d4" * 4  # synthetic, never a real credential
+SALT = "p" * 64
+REHEARSAL = "a" * 64  # a rehearsal id is a 64-hex sha
+DEAD_UPSTREAM = px.Upstream(host="127.0.0.1", port=1, tls=False)  # no request ever reaches it
+_pn = 0
+
+
+def _pnid() -> str:
+    global _pn
+    _pn += 1
+    return f"{_pn:032x}"
+
+
+def _proxy_journal(
+    tmp_path: Path, *, r: int = 10**12, cap: int = 10**15, scope: str = "smoke-screening"
+) -> tuple[bd.Budget, str]:
+    """A journal with host/init/authorise but NO run_open (the factory writes run_open)."""
+    import hashlib
+
+    parent = tmp_path / f"pj{_pnid()}"
+    parent.mkdir()
+    budget = bd.Budget.create(parent, clock=lambda: 1.0)
+    bid = _pnid()
+
+    def sha(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def put(rec: dict[str, Any]) -> None:
+        budget.write(lambda _s, rec=rec: rec)  # type: ignore[misc]
+
+    put({"kind": "init", "budget_id": bid, "campaign": "m5", "workspace": "/w",
+         "workspace_sha256": sha("/w")})  # fmt: skip
+    put({"kind": "authorise", "budget_id": bid, "scope": scope, "cap": cap, "r": r,
+         "provider_limit": max(cap, 10**18), "price_date": "2026-11-30",
+         "price_sha256": sha("p"), "policy_sha256": sha("q"),
+         "global_inference": True, "no_priority_tier": True})  # fmt: skip
+    return budget, bid
+
+
+def _proxy_policy() -> pp.Policy:
+    return pp.Policy(
+        model="claude-x", models={}, fields=frozenset(), tool_types=frozenset(),
+        content_types=frozenset(), context_edits=frozenset(), sha256="0" * 64,
+        max_reservation=10**11,
+    )  # fmt: skip
+
+
+def _proxy_factory(tmp_path: Path, **kw: Any) -> tuple[pf.ProxyFactory, bd.Budget, str]:
+    budget, bid = _proxy_journal(tmp_path, **kw)
+    factory = pf.ProxyFactory(
+        PROXY_KEY, budget, bid, "smoke-screening", _proxy_policy(), SALT,
+        workspace=tmp_path, rehearsal_id=REHEARSAL, upstream=DEAD_UPSTREAM,
+    )  # fmt: skip
+    return factory, budget, bid
+
+
+def _proxy_backend(
+    tmp_path: Path, docker: FakeDocker, factory: pf.ProxyFactory, **kw: Any
+) -> bk.DockerBackend:
+    toolchain, templates = tmp_path / "toolchain", tmp_path / "templates"
+    for name in ("baseline", "token-sparen"):
+        (templates / name / ".claude").mkdir(parents=True, exist_ok=True)
+    toolchain.mkdir(exist_ok=True)
+    return bk.DockerBackend(
+        toolchain, templates, runner=docker, environ=_env_base(), credential="proxy",
+        factory=factory, **kw
+    )  # fmt: skip
+
+
+@pytest.fixture
+def ok_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bk.platform, "system", lambda: "Darwin")
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+
+
+def _proxy_ok(out: Path, env: Mapping[str, str]) -> None:
+    # a clean baseline run (no token-sparen plugin or hook): load verification must pass
+    stream = [STREAM[0], STREAM[2]]  # init + result, without the token-sparen hook_response
+    _write_container_outputs(out, agent_exit=0, timed_out=False, stream=stream, ts=False)
+
+
+def _plant_key(out: Path, env: Mapping[str, str]) -> None:
+    _proxy_ok(out, env)
+    (out / "leak.txt").write_text("see " + PROXY_KEY, encoding="utf-8")
+
+
+def _plant_oat(out: Path, env: Mapping[str, str]) -> None:
+    _proxy_ok(out, env)
+    (out / "oat.txt").write_text(SECRET, encoding="utf-8")  # an sk-ant-oat token: other_leak
+
+
+def _plant_run_token(out: Path, env: Mapping[str, str]) -> None:
+    _proxy_ok(out, env)
+    (out / "tok.txt").write_text("tsb-run-" + "x" * 43, encoding="utf-8")
+
+
+def _stops(out: bk.RunOutcome) -> dict[str, str | None]:
+    return {s.reason: s.fingerprint for s in out.stops}
+
+
+def test_proxy_happy_path_mounts_the_token_not_the_key(tmp_path: Path, ok_host: None) -> None:
+    docker = FakeDocker(container=_proxy_ok)
+    factory, budget, _ = _proxy_factory(tmp_path)
+    out = _proxy_backend(tmp_path, docker, factory).run(_req(tmp_path))
+    assert out.status == ("ok", "success"), out.problems
+    argv, env, _ = docker.run_call()
+    # the run TOKEN is mounted (tsb-run-…), never the real key; env points the agent at the proxy
+    assert docker.secret_seen is not None and docker.secret_seen[0].startswith("tsb-run-")
+    assert docker.secret_seen[0] != PROXY_KEY and PROXY_KEY not in docker.secret_seen[0]
+    names = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
+    assert env[bk.CREDENTIAL_ENV] == "proxy" and "TSB_CREDENTIAL" in names
+    assert env[bk.PROXY_URL_ENV].startswith("http://host.docker.internal:")
+    assert env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "0"
+    # the real key is in no docker call surface at all
+    for call_argv, call_env, _t in docker.calls:
+        assert not any(PROXY_KEY in a for a in call_argv)
+        assert not any(PROXY_KEY in v for v in call_env.values())
+    # the run opened and closed; nothing retired on a clean run
+    run = budget.view().runs[out.proxy.run_id]  # type: ignore[union-attr]
+    assert run.closed and budget.view().retired == frozenset()
+    assert out.proxy is not None
+
+
+def test_proxy_credential_without_a_factory_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(bk.BackendError, match="ProxyFactory"):
+        bk.DockerBackend(tmp_path, tmp_path, credential="proxy")
+
+
+def test_run_refuses_a_none_credential(tmp_path: Path) -> None:
+    backend = bk.DockerBackend(tmp_path, tmp_path, credential=None)
+    with pytest.raises(bk.BackendError, match="credential"):
+        backend.run(_req(tmp_path))
+
+
+def test_proxy_planted_key_quarantines_then_stops_then_closes(
+    tmp_path: Path, ok_host: None
+) -> None:
+    docker = FakeDocker(container=_plant_key)
+    factory, budget, _ = _proxy_factory(tmp_path)
+    req = _req(tmp_path)
+    out = _proxy_backend(tmp_path, docker, factory).run(req)
+    assert out.status == ("infra_fail", "leak")
+    run_id = out.proxy.run_id  # type: ignore[union-attr]
+    # the leak stop carries the fingerprint and the run is closed AFTER it (run_close is last)
+    assert _stops(out)["key_leak"] == bd.fingerprint(SALT, PROXY_KEY)
+    state = budget.view()
+    assert "key_leak" in state.runs[run_id].stops and state.runs[run_id].closed
+    assert bd.fingerprint(SALT, PROXY_KEY) in state.retired  # key_leak retires durably
+    # the outputs were quarantined: the planted file is gone, a marker remains
+    assert not (req.run_dir / "leak.txt").exists()
+    assert (req.run_dir / lk.QUARANTINE_MARKER).exists()
+
+
+def test_proxy_other_leak_does_not_retire(tmp_path: Path, ok_host: None) -> None:
+    docker = FakeDocker(container=_plant_oat)
+    factory, budget, _ = _proxy_factory(tmp_path)
+    out = _proxy_backend(tmp_path, docker, factory).run(_req(tmp_path))
+    assert out.status == ("infra_fail", "leak")
+    assert _stops(out)["other_leak"] is None  # no fingerprint
+    assert budget.view().retired == frozenset()  # other_leak does not retire
+
+
+def test_proxy_unscanned_retires(
+    tmp_path: Path, ok_host: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_chmod = lk.os.chmod
+    # the scan's chmod-to-0700 retry cannot help (no-op); a real chmod(0) still seals the file
+    monkeypatch.setattr(
+        lk.os, "chmod", lambda p, m, *a, **k: None if m == 0o700 else real_chmod(p, m, *a, **k)
+    )
+
+    def plant_unreadable(out: Path, env: Mapping[str, str]) -> None:
+        _proxy_ok(out, env)
+        bad = out / "sealed.txt"
+        bad.write_text("x", encoding="utf-8")
+        bad.chmod(0)
+
+    docker = FakeDocker(container=plant_unreadable)
+    factory, budget, _ = _proxy_factory(tmp_path)
+    try:
+        out = _proxy_backend(tmp_path, docker, factory).run(_req(tmp_path))
+    finally:
+        pass
+    assert out.status == ("infra_fail", "leak")
+    assert _stops(out)["unscanned"] == bd.fingerprint(SALT, PROXY_KEY)
+    assert bd.fingerprint(SALT, PROXY_KEY) in budget.view().retired
+
+
+def test_proxy_run_token_in_output_is_not_a_leak(tmp_path: Path, ok_host: None) -> None:
+    docker = FakeDocker(container=_plant_run_token)
+    factory, budget, _ = _proxy_factory(tmp_path)
+    out = _proxy_backend(tmp_path, docker, factory).run(_req(tmp_path))
+    assert out.status == ("ok", "success"), out.problems
+    assert budget.view().retired == frozenset()
+
+
+def test_proxy_internal_listener_failure_tears_down_without_handover(
+    tmp_path: Path, ok_host: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(px.Proxy, "start", lambda self: (_ for _ in ()).throw(px.StartFailed()))
+    docker = FakeDocker(container=_container_success)
+    factory, budget, _ = _proxy_factory(tmp_path)
+    out = _proxy_backend(tmp_path, docker, factory).run(_req(tmp_path))  # no HandOver
+    assert out.status[0] == "infra_fail"
+    assert "internal" in _stops(out)  # the backend recorded the internal stop
+    assert budget.view().runs[out.proxy.run_id].closed  # type: ignore[union-attr]
+    assert not any(c[0][1] == "run" and "--rm" not in c[0] for c in docker.calls)  # no container
+
+
+def test_proxy_journal_failure_at_close_run_hands_over(
+    tmp_path: Path, ok_host: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = FakeDocker(container=_container_success)
+    factory, budget, _ = _proxy_factory(tmp_path)
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise bl.JournalFailed("sync failed")
+
+    monkeypatch.setattr(bk, "close_run", boom)
+    req = _req(tmp_path)
+    with pytest.raises(HandOver):
+        _proxy_backend(tmp_path, docker, factory).run(req)
+    # the run was left OPEN for recovery: no run_close, no end
+    run_id = next(iter(budget.view().runs))
+    assert not budget.view().runs[run_id].closed
+
+
+def test_proxy_quarantine_failure_after_scan_hands_over_leaving_evidence(
+    tmp_path: Path, ok_host: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = FakeDocker(container=_plant_key)
+    factory, budget, _ = _proxy_factory(tmp_path)
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bk, "quarantine", boom)
+    req = _req(tmp_path)
+    with pytest.raises(HandOver):
+        _proxy_backend(tmp_path, docker, factory).run(req)
+    run_id = next(iter(budget.view().runs))
+    state = budget.view()
+    # the stop was synced BEFORE the quarantine was attempted; the run is NOT closed; the leaked
+    # file is still there for recovery (quarantine never deletes before its stop is synced)
+    assert "key_leak" in state.runs[run_id].stops and not state.runs[run_id].closed
+    assert (req.run_dir / "leak.txt").exists()
+
+
+def test_proxy_unconfirmable_removal_hands_over(
+    tmp_path: Path, ok_host: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = FakeDocker(container=_proxy_ok)
+    factory, budget, _ = _proxy_factory(tmp_path)
+    backend = _proxy_backend(tmp_path, docker, factory)
+
+    def boom(req: bk.RunRequest, name: str) -> None:
+        raise bk.BackendError("container removal could not be confirmed")
+
+    monkeypatch.setattr(backend, "_remove_container_confirmed", boom)
+    with pytest.raises(HandOver):
+        backend.run(_req(tmp_path))
+    run_id = next(iter(budget.view().runs))
+    assert not budget.view().runs[run_id].closed
+
+
+def test_proxy_journal_failed_during_run_hands_over(
+    tmp_path: Path, ok_host: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = FakeDocker(container=_container_success)
+    factory, budget, _ = _proxy_factory(tmp_path)
+    real_open = factory.open
+
+    def open_then_fail(req: pf.OpenReq) -> pf.ProxySession:
+        session = real_open(req)
+        session.failed.set()  # the gate's journal-failure event, as if a forward's sync failed
+        return session
+
+    monkeypatch.setattr(factory, "open", open_then_fail)
+    with pytest.raises(HandOver):
+        _proxy_backend(tmp_path, docker, factory).run(_req(tmp_path))
+    run_id = next(iter(budget.view().runs))
+    assert not budget.view().runs[run_id].closed  # nothing written after the failure
+
+
+def test_proxy_watcher_kills_the_container_on_journal_failure(
+    tmp_path: Path, ok_host: None
+) -> None:
+    import threading
+
+    docker = FakeDocker(container=_container_success)
+    factory, budget, _ = _proxy_factory(tmp_path)
+    backend = _proxy_backend(tmp_path, docker, factory)
+    run_dir = tmp_path / "runs" / "a1"
+    run_dir.mkdir(parents=True)
+    session = factory.open(pf.OpenReq(key_id="k", attempt=1, run_dir=run_dir))
+    try:
+        session.failed.set()
+        stop_watch = threading.Event()
+        watcher = threading.Thread(
+            target=backend._kill_on_failure, args=(session, "tsb-x", stop_watch)
+        )
+        watcher.start()
+        watcher.join(2.0)
+        stop_watch.set()
+        assert ["docker", "kill", "tsb-x"] in [c[0] for c in docker.calls]
+    finally:
+        session.revoke()
+        try:
+            session.close(drain=0.0)
+        except HandOver:
+            pass
+
+
+def test_proxy_refuses_non_default_network(tmp_path: Path, ok_host: None) -> None:
+    docker = FakeDocker(container=_container_success)
+    factory, _, _ = _proxy_factory(tmp_path)
+    backend = _proxy_backend(tmp_path, docker, factory, networks={"baseline": "egress"})
+    with pytest.raises(bk.BackendError, match="network"):
+        backend.run(_req(tmp_path))
+
+
+def test_proxy_exception_right_after_open_still_tears_down(
+    tmp_path: Path, ok_host: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # review-focus #5: an exception the instant the container step begins still runs full teardown
+    docker = FakeDocker(container=_container_success)
+    factory, budget, _ = _proxy_factory(tmp_path)
+    backend = _proxy_backend(tmp_path, docker, factory)
+
+    def boom(*a: Any, **k: Any) -> list[str]:
+        raise RuntimeError("mount refused")
+
+    monkeypatch.setattr(backend, "run_argv", boom)
+    out = backend.run(_req(tmp_path))  # no HandOver: this is infra_fail/docker, torn down normally
+    assert out.status == ("infra_fail", "docker")
+    assert out.proxy is not None and budget.view().runs[out.proxy.run_id].closed
