@@ -254,7 +254,7 @@ class Proxy:
             # itself (verified), so the real guard is the env refusal above. (stub types it str)
             ctx.keylog_filename = None  # type: ignore[assignment]
             self._context = ctx
-        self.run_token = secrets.token_urlsafe(32)
+        self.run_token = "tsb-run-" + secrets.token_urlsafe(32)  # D2: must not imitate a key
         self._gate = Gate(
             budget, budget_id, run_id, in_flight=limits.in_flight, waiting=limits.waiting
         )
