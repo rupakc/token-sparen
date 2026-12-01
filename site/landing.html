@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{csp}}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="An open-source Claude Code plugin that can shorten long tool output, and learns when that is safe enough to do.">
+<title>token-sparen: fold the noise, keep the failures</title>
+<link rel="stylesheet" href="{{css}}">
+<link rel="icon" href="{{icon}}" type="image/svg+xml">
+<script src="site.js" defer></script>
+</head>
+<body class="landing">
+<a class="skip" href="#main">Skip to content</a>
+{{preview}}
+<header><div class="wrap"><a class="brand" href="{{home}}">token-sparen</a>
+<div class="links"><a href="#lab-section">Learning lab</a>
+<a href="#compare">Compare</a> <a href="#all-docs">Docs</a>
+<a href="https://github.com/rupakc/token-sparen">GitHub</a></div></div></header>
+<main id="main">
+{{content}}
+</main>
+<nav id="all-docs" class="wrap" aria-label="Documentation">
+{{nav}}
+</nav>
+<footer><div class="wrap">
+<p>token-sparen {{version}} (commit {{commit}}), MIT licence.
+<a href="{{edit_url}}">Edit this page on GitHub</a></p>
+</div></footer>
+</body>
+</html>

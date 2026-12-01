@@ -2,7 +2,7 @@
 
 **Hook:** PreToolUse and PostToolUse on file reads. **Default:** off (opt-in). **Learned:** yes.
 
-Read de-duplication is off by default in v1.0 because of one risk it cannot rule out: after a `/rewind` in which you edit the prompt before sending it again, no hook tells token-sparen that the later reads are gone, so a pointer could refer to content the model no longer has. To turn it on, put this in your own `~/.token-sparen/config.toml` (a project's `token-sparen.toml` or a `TOKEN_SPAREN_*` variable can only keep it off):
+Read de-duplication is off by default because of one risk it cannot rule out: after a `/rewind` in which you edit the prompt before sending it again, no hook tells token-sparen that the later reads are gone, so a pointer could refer to content the model no longer has. To turn it on, put this in your own `~/.token-sparen/config.toml` (a project's `token-sparen.toml` or a `TOKEN_SPAREN_*` variable can only keep it off):
 
 ```toml
 [read_dedupe]

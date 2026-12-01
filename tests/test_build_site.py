@@ -128,20 +128,36 @@ def test_site_internal_links_resolve(tmp_path: Path) -> None:
     assert 'href="https://github.com/rupakc/token-sparen/blob/main/LICENSE"' in comp
 
 
-def test_site_has_no_external_resources_or_scripts(tmp_path: Path) -> None:
+_CSP = (
+    "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; "
+    "form-action 'none'; script-src "
+)
+
+
+def test_site_scripts_are_first_party_only(tmp_path: Path) -> None:
     out = build(tmp_path)
-    assert (out / "style.css").is_file()
+    assert (out / "style.css").is_file() and (out / "site.js").is_file()
     for f in out.rglob("*"):
         if not f.is_file():
             continue
         text = f.read_text(encoding="utf-8")
-        assert "<script" not in text.lower(), f
         assert "@import" not in text and "url(http" not in text, f
-        if f.suffix == ".html":
-            assert not re.search(r"<(iframe|object|embed|form)\b", text, re.I), f
-            assert not re.search(r"<link[^>]+href=[\"']?(https?:)?//", text, re.I), f
-            assert not re.search(r"\bsrc=[\"']?(https?:)?//", text, re.I), f
-            assert not re.search(r"<[^>]*\son\w+=", text), f
+        if f.suffix != ".html":
+            continue
+        landing = f == out / "index.html"
+        scripts = re.findall(r"<script\b.*?</script\s*>", text, re.I | re.S)
+        assert scripts == (['<script src="site.js" defer></script>'] if landing else []), f
+        assert text.lower().count("<script") == len(scripts), f
+        csp = _CSP + ("'self'" if landing else "'none'")
+        assert f'<meta http-equiv="Content-Security-Policy" content="{csp}">' in text, f
+        assert not re.search(r"<(iframe|object|embed|form)\b", text, re.I), f
+        assert not re.search(r"<link[^>]+href=[\"']?(https?:)?//", text, re.I), f
+        assert not re.search(r"\bsrc=[\"']?(https?:)?//", text, re.I), f
+        assert not re.search(r"<[^>]*\s(?:on\w+|style)=", text), f
+    js = (out / "site.js").read_text(encoding="utf-8")
+    for bad in ("fetch(", "XMLHttpRequest", "WebSocket", "sendBeacon", "eval(", "innerHTML",
+                "cookie", "localStorage", "sessionStorage", "http:", "https:"):  # fmt: skip
+        assert bad not in js, bad
 
 
 def test_site_without_evidence_says_no_results(tmp_path: Path) -> None:
@@ -191,8 +207,10 @@ def test_demo_blocks_come_from_compressors(tmp_path: Path) -> None:
 
     demos = bs.build_demos()
     by_name = {d.name: d for d in demos}
-    assert {"pytest run", "git diff", "build log", "JSON listing"} <= set(by_name)
-    sample = sampleoutputs.big_pytest()
+    assert {"pytest run", "git diff", "timestamped log", "JSON listing"} <= set(by_name)
+    sample = dict(bs._samples())["pytest run"]
+    assert sample != sampleoutputs.big_pytest()  # its passed count is corrected
+    assert f"{sample.count(' PASSED')} passed" in sample
     d = by_name["pytest run"]
     assert d.before_lines == len(sample.splitlines())
     assert d.after_lines < d.before_lines and d.after_tokens < d.before_tokens
@@ -201,7 +219,8 @@ def test_demo_blocks_come_from_compressors(tmp_path: Path) -> None:
     res = comp.compress(sample, load_level(cfg, "standard"), CompressContext(None, (), cfg))
     assert d.after_text == res.text and d.after_lines == res.kept_lines
     landing = (build(tmp_path) / "index.html").read_text(encoding="utf-8")
-    assert f"{d.before_lines} lines" in landing and f"{d.after_lines} lines" in landing
+    shown = len(d.after_text.splitlines())
+    assert f"{d.before_lines:,} lines" in landing and f"{shown:,} lines" in landing
     assert "Where it shines" in landing and "Quick start" in landing
 
 

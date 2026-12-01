@@ -2010,3 +2010,17 @@ and the two new issues they found.
   below the floor, and the two others were file contents. So it shows no savings and says nothing
   about trimming. The floor, the defaults and the tasks stay as they are, and nothing is tuned on
   these tasks. The report is kept apart from E4's Evidence, and `docs/evidence/e4.json` is not created.
+- 2026-12-01 Owner decision: publish the 0.x preview (`v0.5.0-preview.1`, unsigned GitHub
+  pre-release), the wiki and an interactive site now. This changes two M6 decisions. (1) "No
+  JavaScript": the landing page alone loads one first-party script (`site/site.js`); a CSP on every
+  page enforces it, and nothing external is loaded. (2) "Docs only after a release":
+  `docs-preview.yml` (manual, `main` only) publishes the preview docs and refuses once a stable
+  release exists. The release workflows behave as before. The site makes no E4 claim: its figures
+  come from the real code on synthetic samples, and the planned savings explorer waits for E4. The
+  comparison covers approaches only, from READMEs pinned to a commit (read 2026-12-01).
+  Plan: `docs/plans/2026-12-01-preview-site.md`.
+- 2026-12-01 Known issue, not fixed yet because a fix changes the measured plugin hash: the
+  test-report compressor drops the `=== FAILURES ===` heading, which `is_error_line` matches. This
+  breaks "never elide error lines" (error messages and failing tests are kept). The same applies to
+  the "nothing is lost" and "never elided" wording in `skills/token-sparen/SKILL.md`. The README and
+  `docs/user` are already corrected. Fix both with the next plugin change.

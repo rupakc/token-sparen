@@ -2,23 +2,30 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{csp}}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{title}} - token-sparen</title>
 <link rel="stylesheet" href="{{css}}">
+<link rel="icon" href="{{icon}}" type="image/svg+xml">
 </head>
-<body>
-<header><a class="brand" href="{{home}}">token-sparen</a></header>
+<body class="docs">
+<a class="skip" href="#main">Skip to content</a>
+{{preview}}
+<header><div class="wrap"><a class="brand" href="{{home}}">token-sparen</a>
+<a href="https://github.com/rupakc/token-sparen">GitHub</a></div></header>
 <div class="layout">
 <nav aria-label="Documentation">
 {{nav}}
 </nav>
 <main>
+<div id="main">
 {{content}}
+</div>
 </main>
 </div>
-<footer>
-<p>token-sparen {{version}} (commit {{commit}}) - MIT licence -
+<footer><div class="wrap">
+<p>token-sparen {{version}} (commit {{commit}}), MIT licence.
 <a href="{{edit_url}}">Edit this page on GitHub</a></p>
-</footer>
+</div></footer>
 </body>
 </html>

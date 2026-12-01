@@ -2,7 +2,7 @@
 
 ## Surfaces
 
-token-sparen v1.0 supports **Claude Code only**: the Claude Code CLI and the IDE extensions that use it.
+This version of token-sparen supports **Claude Code only**: the Claude Code CLI and the IDE extensions that use it.
 
 Other surfaces can add a directory plugin (the claude.ai chat, Cowork), but they do not run command hooks or `python3` the same way. token-sparen is **unsupported** there. If its skill is loaded on such a surface it replies that token-sparen works in Claude Code only and runs nothing else.
 
@@ -22,7 +22,7 @@ Replacing a tool result needs the `updatedToolOutput` hook feature, which older 
 
 ## Unsupported
 
-- Other agent hosts (planned for later, not v1.0).
+- Other agent hosts (planned for later, not in this version).
 - The statusline on Windows.
 - Windows without Git Bash (hooks in PowerShell).
 - Claude surfaces that are not Claude Code, as above.

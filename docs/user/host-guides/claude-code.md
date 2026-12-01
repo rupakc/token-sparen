@@ -4,7 +4,7 @@ All of this is on by default unless marked opt-in. Nothing is sent anywhere. Req
 
 ## What changes in your session
 
-- **Compression (quality first).** A tool result of at least 2000 estimated tokens that is a diff, search result, test report, compiler output, build or install log, JSON, `pplx` result or timestamped log may be replaced by a shorter version that keeps the head and tail and every error line, ending with a recovery marker. File contents, plain text, tables and stack traces are shown in full by default. Details: [Output compression](../mechanisms/compression.md).
+- **Compression (quality first).** A tool result of at least 2000 estimated tokens that is a diff, search result, test report, compiler output, build or install log, JSON, `pplx` result or timestamped log may be replaced by a shorter version that keeps the head and tail and the error messages, ending with a recovery marker. File contents, plain text, tables and stack traces are shown in full by default. Details: [Output compression](../mechanisms/compression.md).
 - **Never larger.** A replacement is used only if it is no longer than what the model would have seen anyway and saves at least 15 % of it.
 - **Never touched.** Results under 2000 tokens, edit tools, `TodoWrite`, `AskUserQuestion`, `ExitPlanMode`, images and PDFs, and failing tool calls (Claude Code cannot replace the result of a failed call).
 - **Guards** block a few unbounded commands: [Guards](../mechanisms/guards.md).
@@ -25,7 +25,7 @@ A trimmed result ends with a marker:
 
 - `token-sparen show <id>` prints the full text (the id is 12 hex characters); or read the `<path>` file. Add `--project <dir>` if you are not in that project. `show` serves only outputs this install saved itself; an output saved before an upgrade stays readable at its marker path until the 14-day cleanup. Without the `token-sparen` command on your `PATH` (a plugin-only install), the marker names the plugin's bundled CLI instead, for example `python3 -I "<plugin>/hooks/run_cli.py" show a1b2c3d4e5f6` (on Windows `py -3` or `python`), so the command in the marker always runs.
 - Full outputs live in `<project>/.token-sparen/outputs/<id>.txt`. Old files are pruned whenever a new one is written: those older than 14 days, then the oldest beyond 200 files or 100 MB.
-- Error lines, failures and stack-trace edges are never elided. Ask the model to read the file when it needs more; usually the visible lines suffice.
+- Error messages, failing tests and stack-trace edges are kept. Section headings, such as `=== FAILURES ===` in a test report, can be dropped. Ask the model to read the file when it needs more; usually the visible lines suffice.
 
 ## The /token-sparen skill
 

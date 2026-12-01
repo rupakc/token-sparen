@@ -73,7 +73,8 @@ jobs:
 
   # Syncs the generated pages into the repository's wiki. OWNER ACTION O3: create the first wiki
   # page once in the GitHub UI (Wiki tab) so the .wiki repository exists; until then the checkout
-  # below fails. Only this workflow writes the wiki; manual wiki edits are overwritten.
+  # below fails. Only this workflow and, before the first stable release,
+  # docs-preview.yml write the wiki; manual wiki edits are overwritten.
   wiki:
     needs: build
     runs-on: ubuntu-latest

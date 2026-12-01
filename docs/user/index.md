@@ -1,11 +1,11 @@
 # token-sparen
 
-token-sparen is an open-source Claude Code plugin that cuts token usage without hurting output quality. It trims noisy tool output (test runs, build logs, JSON, diffs, searches) before the model sees it, never trims file contents by default, keeps the full text on disk so nothing is lost, blocks a few clearly unbounded commands and shows a live token meter. Everything runs locally; there is no telemetry and no network access.
+token-sparen is an open-source Claude Code plugin that can shorten long tool output and learns when that is safe enough to do. This is a **0.x preview**: nothing was trimmed in our first benchmark, and it found no measurable cost difference. Each task ran only once with token-sparen and once without it, so this does not show that cost or quality is the same ([results and limits](https://github.com/rupakc/token-sparen/blob/main/docs/reports/preview-results.md)). It can trim noisy tool output (test runs, build logs, JSON, diffs, searches) before the model sees it, never trims file contents by default, saves the full text of each trim on disk (old files are removed by default limits), blocks a few clearly unbounded commands and shows a live token meter. Everything runs locally; there is no telemetry and no network access.
 
 ## Start here
 
 1. [Install](install.md) the plugin (and, optionally, the command-line tool).
-2. Check the [support matrix](support.md): macOS and Linux, Claude Code only for v1.0.
+2. Check the [support matrix](support.md): macOS and Linux, Claude Code only.
 3. Run `/token-sparen doctor`, then see the [Claude Code guide](host-guides/claude-code.md) for what changes in your session.
 4. Something not trimmed, or not working? [Troubleshooting](troubleshooting.md).
 5. Want it off? [Turning it off](host-guides/claude-code.md#turning-it-off) and [Uninstall](uninstall.md).
@@ -25,7 +25,7 @@ token-sparen is an open-source Claude Code plugin that cuts token usage without 
 
 ## Status and roadmap
 
-This is the Claude Code release (v1.0). Support for other agent hosts and further ideas (an API compression proxy for clients without hooks, shared team priors, more host adapters) are listed as future work in the [design spec](docs/specs/2026-11-25-token-sparen-design.md), section 15; none of it is promised for a date.
+This is a 0.x preview for Claude Code. Support for other agent hosts and further ideas (an API compression proxy for clients without hooks, shared team priors, more host adapters) are listed as future work in the [design spec](docs/specs/2026-11-25-token-sparen-design.md), section 15; none of it is promised for a date.
 
 ## Licence
 

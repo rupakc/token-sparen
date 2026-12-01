@@ -1,0 +1,122 @@
+name: Docs preview
+
+# Publishes the site and the wiki of the 0.x preview from main (owner decision 2026-12-01, see
+# docs/release/runbook.md). Manual only. It refuses as soon as a stable release exists, and checks
+# again right before each publish, so it can never replace released docs: from then on only
+# release.yml and docs.yml (through docs-deploy.yml) publish them. Any API error fails the job.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Only main, and only before the first stable release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "::error::run this workflow from main"; exit 1; }
+          stable=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
+          [ -z "$stable" ] || { echo "::error::a stable release exists, use docs.yml"; exit 1; }
+
+  build:
+    needs: guard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      # no pip cache in the job that holds the deny-list secret (as in docs-deploy.yml)
+      - run: pip install --no-cache-dir -e ".[docs]"
+      - run: python scripts/build_site.py --out _site
+      - run: python scripts/check_denylist.py --path _site --require-private-words
+        env:
+          TOKEN_SPAREN_DENYLIST: ${{ secrets.TOKEN_SPAREN_DENYLIST }}
+      - run: python scripts/build_wiki.py --out _wiki --ref "$GITHUB_SHA"
+      - run: python scripts/check_denylist.py --path _wiki --require-private-words
+        env:
+          TOKEN_SPAREN_DENYLIST: ${{ secrets.TOKEN_SPAREN_DENYLIST }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: wiki
+          path: _wiki
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa  # v3.0.1
+        with:
+          path: _site
+
+  deploy-pages:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Still no stable release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          stable=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
+          [ -z "$stable" ] || { echo "::error::a stable release exists, use docs.yml"; exit 1; }
+      - id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e  # v4.0.5
+
+  # The wiki is generated: manual edits are overwritten (as in docs-deploy.yml).
+  wiki:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: wiki
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: wiki
+          path: _wiki
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          repository: ${{ github.repository }}.wiki
+          path: wiki
+          token: ${{ github.token }}
+      - name: Still no stable release, then update the wiki
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          stable=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
+          [ -z "$stable" ] || { echo "::error::a stable release exists, use docs.yml"; exit 1; }
+          cd wiki
+          find . -maxdepth 1 -name '*.md' -type f -delete
+          cp ../_wiki/*.md .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "wiki already up to date"; exit 0
+          fi
+          git commit -m "docs: sync preview wiki from ${GITHUB_SHA:0:7}"
+          git push

@@ -8,7 +8,7 @@
 
 **Mechanism.** The code behind one behaviour: [compression](mechanisms/compression.md), [guards](mechanisms/guards.md), [read de-duplication](mechanisms/read-dedupe.md), [governor](mechanisms/governor.md), [boundary](mechanisms/boundary.md), [subagent brief](mechanisms/subagent.md), [facts](mechanisms/facts.md), [tool pruning](mechanisms/tool-pruning.md), [loop guard](mechanisms/loop-guard.md) and the [statusline](mechanisms/statusline.md).
 
-**Marker and recovery.** Every trim ends with `[token-sparen: kept X of Y lines · full output: <path> · ...]` and the full text is on disk, so nothing is lost ([Recovering trimmed output](host-guides/claude-code.md#recovering-trimmed-output)).
+**Marker and recovery.** Every trim ends with `[token-sparen: kept X of Y lines · full output: <path> · ...]` and the full text is saved on disk until it is pruned ([Recovering trimmed output](host-guides/claude-code.md#recovering-trimmed-output)).
 
 **Regret.** A sign that a trim hurt: the agent read the saved full output, re-ran the command, or asked for trimmed content. The learner uses a trimming level only while its plausible regret stays under a target.
 

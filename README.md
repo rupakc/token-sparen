@@ -1,9 +1,12 @@
 # token-sparen
 
-An open-source Claude Code plugin that cuts token usage without hurting output quality. It trims
-noisy tool output (test runs, build logs, JSON, diffs, searches) before the model sees it, never
-trims file contents by default, keeps the **full text on disk so nothing is lost**, blocks a few clearly unbounded commands, and
-shows a live token meter. Everything runs locally.
+An open-source Claude Code plugin that can shorten long tool output and learns when that is safe
+enough to do. **This is an early preview with no measured savings yet.** It can trim noisy output
+(test runs, build logs, JSON, diffs, searches) before the model sees it and never trims file
+contents by default. It saves the **full text of each trim on disk** (old files are removed by
+default limits), blocks a few clearly unbounded commands and shows a live token meter. Everything
+runs locally. [Website](https://rupakc.github.io/token-sparen/) ·
+[Wiki](https://github.com/rupakc/token-sparen/wiki)
 
 ## Quick start
 
@@ -132,8 +135,8 @@ All of this is on by default unless marked opt-in. Nothing is sent anywhere. Eac
 
 - **Compression (quality first).** A tool result of at least 2000 estimated tokens that is a diff,
   search result, test report, compiler output, build or install log, JSON, `pplx` result or
-  timestamped log may be replaced by a shorter version that keeps the head and tail and every error
-  line, and ends with a recovery marker. **File contents** (the Read tool, `cat`, `head`, ...),
+  timestamped log may be replaced by a shorter version that keeps the head and tail and the error
+  messages (a section heading can be dropped), and ends with a recovery marker. **File contents** (the Read tool, `cat`, `head`, ...),
   plain text, tables and stack traces are shown in full by default.
   [Details and how to widen it](docs/user/mechanisms/compression.md).
 - **Never larger.** The replacement is used only if it is no longer than what the model would

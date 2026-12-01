@@ -146,9 +146,10 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev,docs]"
-      # Build only (into a temporary directory); deployment is docs.yml, from release tags.
+      # Build only (into a temporary directory); releases deploy from their tag, the 0.x preview
+      # through docs-preview.yml.
       - run: python scripts/build_site.py --out "$RUNNER_TEMP/_site"
-      - run: pytest --no-cov tests/test_build_site.py
+      - run: pytest --no-cov tests/test_build_site.py tests/test_site_landing.py
         env:
           TOKEN_SPAREN_REQUIRE_DOCS: "1"  # a missing Markdown install must fail
 

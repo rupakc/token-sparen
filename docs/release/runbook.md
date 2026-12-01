@@ -42,7 +42,10 @@ error: never create the branch empty.
 **Docs go live only after a successful release.** The site and wiki are published by the `docs`
 job, which runs `.github/workflows/docs-deploy.yml` after `finalize`. So they never describe a
 version that was not approved, published to PyPI and un-drafted. A patch on an older line, one
-that is not the highest release, does not replace the docs. Nothing else publishes them.
+that is not the highest release, does not replace the docs. The only exception is the 0.x preview
+(owner decision 2026-12-01): until the first stable release exists, `docs-preview.yml` (manual, from
+`main` only) publishes the docs of `main`, marked as a preview. It refuses once a stable release
+exists, so it can never replace released docs.
 `.github/workflows/docs.yml` is a manual re-deploy only (`workflow_dispatch`): restore or
 re-publish the docs of an already released version exactly as that tag holds them (tags are
 immutable, so a later docs fix reaches the site only with the next release). Run it **from the tag** (Actions → Docs → Run workflow → *Use workflow from*: Tags →
