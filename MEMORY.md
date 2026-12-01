@@ -2005,3 +2005,8 @@ and the two new issues they found.
   tag. The method was fixed before any run (`docs/reports/preview-method.md`). Set by the drafter:
   all agent runs come before the oracle check and grading, so they never compete for memory, and
   `run_campaign(policy=None)` skips the subscription quota and stops at a rate failure.
+- 2026-12-01 The 0.x preview comparison is complete and published with the real results
+  (`docs/reports/preview-results.md`). token-sparen trimmed nothing in it: almost every output was
+  below the floor, and the two others were file contents. So it shows no savings and says nothing
+  about trimming. The floor, the defaults and the tasks stay as they are, and nothing is tuned on
+  these tasks. The report is kept apart from E4's Evidence, and `docs/evidence/e4.json` is not created.

@@ -24,8 +24,9 @@ trimming is worth its risk. Quality comes first: when in doubt, nothing is trimm
   (`TOKEN_SPAREN_DISABLE=1`) turns every hook into a no-op; hooks fail open.
 - Documentation at the project site, built from `docs/user`, including install, upgrade,
   uninstall, troubleshooting and a privacy and security page.
-- Measured results are published only in the Evidence table of the release notes and the
-  Evidence page, each with its confidence interval; this changelog states none.
+- Measured results of the live benchmark (E4) are published only in the Evidence table of the
+  release notes and the Evidence page, each with its confidence interval; this changelog states
+  none. The early 0.x preview comparison has its own report, `docs/reports/preview-results.md`.
 
 ### What changed since the 0.x milestones
 

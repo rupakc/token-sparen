@@ -31,6 +31,10 @@ statusline `saved` segment uses the same net figure). Net can be zero or negativ
 No published benchmark results yet. Results appear here only from the live benchmark (E4), each with its 95 % CI, number of tasks, seeds, model, date and the plugin hash it measured.
 <!-- evidence:end -->
 
+The early 0.x preview comparison is not part of E4. token-sparen trimmed nothing in it, and it
+shows no measurable difference in cost
+([results and limits](https://github.com/rupakc/token-sparen/blob/main/docs/reports/preview-results.md)).
+
 ## Requirements
 
 - Claude Code: the minimum, 2.1.121, is declared in the plugin manifest; tested with 2.1.332.

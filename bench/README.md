@@ -92,7 +92,8 @@ an unexpected error), `2` a refusal.
 `toolchain/`, the two templates, the dataset, `grade-venv/` and the Mini images. It uses the E4
 scheduler, grader and statistics, but no tag, plan, quota or anchors, so it can never support the
 v1.0 gate. Agent code can read the API key. `run` can be repeated after a stop. The private result
-is `W/preview.json`.
+is `W/preview.json`, and the published one is the
+[results report](../docs/reports/preview-results.md).
 
 ## Dry run
 
