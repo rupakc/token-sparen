@@ -165,3 +165,83 @@ def test_p8_scan_patterns_have_no_api_key_rule(tmp_path: Path) -> None:
     assert leak.scan_for_token([tmp_path], TOKEN) == []
     assert leak.scan_for_token([tmp_path], "") == []
     assert leak.scan_for_token([tmp_path], key) == [tmp_path / "out.txt"]
+
+
+# --- the real API-key scan (E4 proxy backend; D2 leak) --------------------------------------
+KEY = "sk-ant-api03-" + "Aa0_" * 12  # synthetic, never a real credential
+RUN_TOKEN = "tsb-run-" + "Bb1-" * 8  # the mounted run token; may legitimately appear in outputs
+
+
+def test_scan_for_key_flags_key_hit_and_quarantines(tmp_path: Path) -> None:
+    run = _run_dir(tmp_path)
+    (run / "stream.jsonl").write_text(f'{{"key":"{KEY}"}}\n', encoding="utf-8")
+    result = leak.scan_for_key([run], KEY)
+    assert result.key_hit is True
+    assert result.unscanned is False
+    assert (run / "stream.jsonl") in result.hits
+
+
+def test_scan_for_key_oat_hit_is_not_a_key_hit(tmp_path: Path) -> None:
+    run = _run_dir(tmp_path)
+    (run / "stream.jsonl").write_text(TOKEN, encoding="utf-8")  # an sk-ant-oat token, not the key
+    result = leak.scan_for_key([run], KEY)
+    assert result.hits  # still quarantines (other_leak)
+    assert result.key_hit is False
+    assert result.unscanned is False
+
+
+def test_scan_for_key_clean_run(tmp_path: Path) -> None:
+    run = _run_dir(tmp_path)
+    result = leak.scan_for_key([run], KEY)
+    assert result.hits == []
+    assert result.key_hit is False
+    assert result.unscanned is False
+
+
+def test_run_token_in_output_is_not_a_key_hit(tmp_path: Path) -> None:
+    run = _run_dir(tmp_path)
+    (run / "stream.jsonl").write_text(f'{{"t":"{RUN_TOKEN}"}}\n', encoding="utf-8")
+    result = leak.scan_for_key([run], KEY)
+    assert result.key_hit is False
+    assert (run / "stream.jsonl") not in result.hits
+
+
+@pytest.mark.parametrize("lead", [b"", b"u", b"us"])
+@pytest.mark.parametrize("encode", [base64.b64encode, base64.urlsafe_b64encode])
+def test_scan_for_key_finds_base64_key_forms(
+    tmp_path: Path, lead: bytes, encode: Callable[[bytes], bytes]
+) -> None:
+    blob = encode(lead + KEY.encode())
+    (tmp_path / "creds").write_bytes(b"x " + blob + b" y")
+    result = leak.scan_for_key([tmp_path], KEY)
+    assert result.key_hit is True
+    assert (tmp_path / "creds") in result.hits
+
+
+def test_key_hits_only_key_forms(tmp_path: Path) -> None:
+    (tmp_path / "k.txt").write_text(KEY, encoding="utf-8")
+    (tmp_path / "o.txt").write_text(TOKEN, encoding="utf-8")  # an oat token, not the key
+    hits = leak.key_hits([tmp_path], KEY)
+    assert (tmp_path / "k.txt") in hits
+    assert (tmp_path / "o.txt") not in hits
+
+
+@pytest.mark.skipif(os.name == "nt", reason="chmod semantics differ on Windows")
+def test_unreadable_after_chmod_is_unscanned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = tmp_path / "run"
+    locked = run / "locked"
+    locked.mkdir(parents=True)
+    (locked / "secret.txt").write_text("whatever", encoding="utf-8")
+    os.chmod(locked, 0o000)
+    monkeypatch.setattr(leak.os, "chmod", lambda *a, **k: None)  # chmod retry does not help
+    try:
+        result = leak.scan_for_key([run], KEY)
+        assert result.unscanned is True
+    finally:
+        os.chmod(locked, 0o700)  # restore so tmp cleanup works
+
+
+def test_leak_in_predictions_is_an_exception() -> None:
+    assert issubclass(leak.LeakInPredictions, Exception)

@@ -20,6 +20,7 @@ import os
 import re
 import stat
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
@@ -118,6 +119,158 @@ def scan_for_token(paths: Sequence[Path], token: str) -> list[Path]:
             if PATTERN.search(name) or any(f in name for f in forms) or _holds(path, forms):
                 hits.add(path)
         except OSError:
+            hits.add(path)
+    return sorted(hits)
+
+
+# --- the real API-key scan (E4 proxy backend; D2) -------------------------------------------
+#
+# The teardown/recovery scan is given the REAL key (never the run token). The full scan keeps
+# today's behaviour (the key's own forms, the ``sk-ant-oat`` pattern, and fail-closed on an
+# unreadable path) plus a key-only second pass whose hits alone retire the key. A path that
+# cannot be read is first made readable (chmod as its owner, links never followed); one that
+# still cannot be read is ``unscanned`` (which also retires the key).
+
+
+class LeakInPredictions(Exception):
+    """A key form found in the predictions while grading (D2): a harness error, not a run leak."""
+
+
+@dataclass(frozen=True)
+class FullScan:
+    """Result of the teardown/recovery scan over a run's outputs for the real key."""
+
+    hits: list[Path]  # every path that quarantines the run (sorted), unscanned paths included
+    key_hit: bool  # any of the key's OWN forms appeared -> stop reason ``key_leak`` (retires)
+    unscanned: bool  # a path stayed unreadable after a chmod retry -> ``unscanned`` (retires)
+
+
+def _key_forms(key: str) -> list[bytes]:
+    """Every byte form of the key itself (raw, percent-encoded, base64), without the oat forms."""
+    raw = key.encode("utf-8")
+    pct = "".join(f"%{b:02X}" for b in raw).encode("ascii")
+    return list(dict.fromkeys(f for f in [raw, pct, pct.lower(), *_b64_forms(raw)] if f))
+
+
+def _chmod_readable(path: Path) -> None:
+    """Best effort: make ``path`` readable as its owner (0700). ``path`` is never a symlink
+    (the walk only reaches regular files and directories), so this never follows a link."""
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _scandir_sorted(directory: Path, unscanned: set[Path]) -> list[os.DirEntry[str]] | None:
+    """Entries of ``directory`` sorted by name; a chmod retry on failure, then ``unscanned``."""
+    for attempt in (0, 1):
+        try:
+            return sorted(os.scandir(directory), key=lambda e: e.name)
+        except OSError:
+            if attempt == 0:
+                _chmod_readable(directory)
+    unscanned.add(directory)
+    return None
+
+
+def _walk_dir_key(directory: Path, unscanned: set[Path]) -> Iterator[Path]:
+    entries = _scandir_sorted(directory, unscanned)
+    if entries is None:
+        return
+    for entry in entries:
+        path = Path(entry.path)
+        try:
+            mode = entry.stat(follow_symlinks=False).st_mode
+        except OSError:
+            unscanned.add(path)
+            continue
+        if stat.S_ISDIR(mode):
+            yield from _walk_dir_key(path, unscanned)
+        elif stat.S_ISREG(mode):
+            yield path
+
+
+def _walk_key(paths: Sequence[Path], unscanned: set[Path]) -> Iterator[Path]:
+    for root in paths:
+        try:
+            mode = root.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unscanned.add(root)
+            continue
+        if stat.S_ISREG(mode):
+            yield root
+        elif stat.S_ISDIR(mode):
+            yield from _walk_dir_key(root, unscanned)
+
+
+def _scan_file(path: Path, key_forms: Sequence[bytes]) -> tuple[bool, bool, bool]:
+    """Read ``path`` once; return (key form matched, ``sk-ant-oat`` matched, readable). A chmod
+    retry on an open/read error; still unreadable -> (False, False, False)."""
+    keep = max(_OVERLAP, *(len(f) for f in key_forms), len(OAT_PREFIX)) - 1
+    for attempt in (0, 1):
+        tail = b""
+        key_m = oat_m = False
+        try:
+            with path.open("rb") as fh:
+                while chunk := fh.read(CHUNK):
+                    window = tail + chunk
+                    if not key_m and any(f in window for f in key_forms):
+                        key_m = True
+                    if not oat_m and PATTERN.search(window):
+                        oat_m = True
+                    if key_m and oat_m:
+                        return True, True, True
+                    tail = window[-keep:]
+            return key_m, oat_m, True
+        except OSError:
+            if attempt == 0:
+                _chmod_readable(path)
+    return False, False, False
+
+
+def scan_for_key(paths: Sequence[Path], key: str) -> FullScan:
+    """Scan every output under ``paths`` (links never followed) for the real ``key``. Returns a
+    `FullScan`: ``hits`` quarantines the run (key forms, an ``sk-ant-oat`` pattern, a name hit, or
+    a path unreadable after a chmod retry); ``key_hit`` iff a key form appeared; ``unscanned`` iff
+    a path stayed unreadable."""
+    key_forms = _key_forms(key)
+    unscanned: set[Path] = set()
+    hits: set[Path] = set()
+    key_hit = False
+    for path in _walk_key(paths, unscanned):
+        name = os.fsencode(path.name)
+        if any(f in name for f in key_forms):
+            key_hit = True
+            hits.add(path)
+            continue
+        name_oat = PATTERN.search(name) is not None
+        key_m, oat_m, readable = _scan_file(path, key_forms)
+        if not readable:
+            unscanned.add(path)
+            continue
+        if key_m:
+            key_hit = True
+            hits.add(path)
+        elif name_oat or oat_m:
+            hits.add(path)
+    hits |= unscanned
+    return FullScan(hits=sorted(hits), key_hit=key_hit, unscanned=bool(unscanned))
+
+
+def key_hits(paths: Sequence[Path], key: str) -> list[Path]:
+    """Paths whose name or content holds one of the key's OWN forms (no oat, no unreadable).
+    Only these retire the key (D2/D6)."""
+    key_forms = _key_forms(key)
+    sink: set[Path] = set()
+    hits: set[Path] = set()
+    for path in _walk_key(paths, sink):
+        name = os.fsencode(path.name)
+        if any(f in name for f in key_forms):
+            hits.add(path)
+            continue
+        if _scan_file(path, key_forms)[0]:
             hits.add(path)
     return sorted(hits)
 
