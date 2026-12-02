@@ -1446,3 +1446,50 @@ def test_proxy_exception_right_after_open_still_tears_down(
     out = backend.run(_req(tmp_path))  # no HandOver: this is infra_fail/docker, torn down normally
     assert out.status == ("infra_fail", "docker")
     assert out.proxy is not None and budget.view().runs[out.proxy.run_id].closed
+
+
+# --- FakeBackend dry-run ProxyReport (Task 7, D10 slice) -----------------------------------
+
+
+def _fake_proxy(scenario: str) -> bk.FakeBackend:
+    return bk.FakeBackend(scenario=lambda _req: scenario, environ=_env_base(), proxy=True)
+
+
+def test_fake_backend_dry_run_yields_a_proxy_report(tmp_path: Path) -> None:
+    out = _fake_proxy("success").run(_req(tmp_path))
+    assert out.status == ("ok", "success")
+    assert out.proxy is not None
+    report = out.proxy
+    assert report.run_id.startswith("dry-")  # synthetic: no real journal run id
+    assert report.known > 0 and report.estimated == 0  # the fake stream's cost, in micro-USD
+    assert report.requests == 1 and report.successes == 1 and report.refusals == {}
+    assert not report.cap_hit and report.cut_off is None and report.stops == ()
+
+
+def test_fake_backend_without_proxy_has_no_report(tmp_path: Path) -> None:
+    assert _fake("success").run(_req(tmp_path)).proxy is None
+
+
+@pytest.mark.parametrize(
+    ("scenario", "cap_hit", "cut_off"),
+    [("cap_hit", True, None), ("cut_off", False, "scope")],
+)
+def test_fake_backend_cap_hit_and_cut_off_report_shape(
+    tmp_path: Path, scenario: str, cap_hit: bool, cut_off: str | None
+) -> None:
+    out = _fake_proxy(scenario).run(_req(tmp_path))
+    assert out.proxy is not None
+    assert out.proxy.cap_hit is cap_hit and out.proxy.cut_off == cut_off
+
+
+def test_fake_backend_dry_run_touches_no_real_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a dry run reads no real budget journal: point the state root at an empty dir and assert it
+    # stays empty (the report is built from the fake stream only)
+    root = tmp_path / "state-root"
+    root.mkdir()
+    monkeypatch.setenv("TOKEN_SPAREN_BENCH_STATE", str(root))
+    out = _fake_proxy("success").run(_req(tmp_path, tag="state"))
+    assert out.proxy is not None
+    assert list(root.iterdir()) == []

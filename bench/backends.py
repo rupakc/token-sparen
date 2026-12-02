@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import platform
 import shutil
@@ -55,7 +56,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -84,7 +85,7 @@ from bench.proxy_factory import (
     write_run_stop,
 )
 from bench.proxy_gate import HandOver
-from bench.streamjson import RunMetrics, parse_stream, with_overhead
+from bench.streamjson import RunMetrics, parse_stream, run_cost, with_overhead
 from bench.tasks import BENCH_DIR, FAKE_BASE_COMMIT, FAKE_DIR, Task, make_fake_repo
 
 PROMPT_FILE = BENCH_DIR / "prompt.md"
@@ -522,6 +523,32 @@ def _default_scenario(req: RunRequest) -> str:
     return os.environ.get("TSB_FAKE_SCENARIO", "success")
 
 
+def fake_proxy_report(req: RunRequest, m: RunMetrics | None, scenario: str) -> ProxyReport:
+    """A synthetic `ProxyReport` for a dry run (spec D10): one priced request whose ``known`` is the
+    run's cost in micro-USD (``amount`` units), no refusals; the ``cap_hit``/``cut_off`` scenarios
+    set only those fields. No real state is read — the numbers come from the fake stream."""
+    cost = run_cost(m) if m is not None else None
+    known = math.ceil(cost * 1_000_000) if cost else 0
+    priced = m is not None and m.total_cost_usd is not None
+    return ProxyReport(
+        run_id="dry-" + hashlib.sha256(req.key_id.encode("utf-8")).hexdigest()[:28],
+        known=known,
+        estimated=0,
+        cap_hit=scenario == "cap_hit",
+        cut_off="scope" if scenario == "cut_off" else None,
+        stops=(),
+        requests=1 if priced else 0,
+        successes=1 if priced else 0,
+        last_failure=None,
+        refusals={},
+        probes=0,
+        charges={"known": 1} if known else {},
+        betas=frozenset(),
+        betas_overflow=False,
+        observed=None,
+    )
+
+
 def copy_state_out(home: Path, rels: tuple[str, ...], dest: Path) -> None:
     """`entry.sh`'s copy-out in Python: each path only when no link lies between ``home`` and
     it; links inside a copied tree are skipped, never followed."""
@@ -552,11 +579,13 @@ class FakeBackend:
         scenario: Callable[[RunRequest], str] | None = None,
         environ: Mapping[str, str] | None = None,
         disk_gb: float = 1000.0,
+        proxy: bool = False,
     ) -> None:
         self.fixtures = fixtures
         self._scenario = scenario or _default_scenario
         self._environ = dict(os.environ if environ is None else environ)
         self._disk_gb = disk_gb
+        self._proxy = proxy  # D10 dry-run: attach a synthetic ProxyReport to each outcome
         self.last_argv: list[str] = []
         self.last_env_names: list[str] = []
         self.ensured: list[str] = []
@@ -620,7 +649,7 @@ class FakeBackend:
                     backstop = True
             if not backstop and scenario != "crash":
                 self._bookkeeping(req, testbed, home, agent_exit)
-        return collect_outcome(
+        outcome = collect_outcome(
             req,
             started=started,
             wall_s=time.time() - started,
@@ -629,6 +658,9 @@ class FakeBackend:
             oom_killed=False,
             token=token,
         )
+        if self._proxy:  # D10 dry-run slice: a synthetic report, built from the fake stream
+            outcome = replace(outcome, proxy=fake_proxy_report(req, outcome.metrics, scenario))
+        return outcome
 
     def _bookkeeping(self, req: RunRequest, testbed: Path, home: Path, agent_exit: int) -> None:
         """What `entry.sh` does after the agent: patch, state copy-out, then exit.json."""
