@@ -14,10 +14,9 @@ publishes anchors), ``toolchain/`` and ``templates/`` (Task 13), ``dataset.jsonl
 
 Real campaigns (Task 13 onwards) need: a tagged freeze per stage (``v0.5.0-screen1`` for
 screening, ``v1.0.0-rc1`` for confirmation, plain tag names only), the oracle preflight, the
-owner's quota readings (``quota set``; account-wide, `bench.quota`), the dedicated OAuth token in
-a 0600 file (``--token-file`` or ``$TOKEN_SPAREN_BENCH_TOKEN_FILE``; never the token itself in
-the environment or argv), and macOS or Linux. Confirmation writes the plan into the ledger
-(`bench.stages.write_plan`, with the frozen plugin's version and the owner's live-pricing date)
+dedicated OAuth token in a 0600 file (``--token-file`` or ``$TOKEN_SPAREN_BENCH_TOKEN_FILE``;
+never the token itself in the environment or argv), and macOS or Linux. Confirmation writes the
+plan into the ledger (`bench.stages.write_plan`, with the plugin version and the live-pricing date)
 and publishes the plan anchor to the ``bench-anchors`` branch before its first run; then one
 commit per push after every graded block (at most `bench.anchors.RUN_CAP` graded runs per
 publication), a heartbeat publication whenever the last one is `HEARTBEAT_S` old, and once at
@@ -25,8 +24,8 @@ the end. ``gate`` fetches that branch first; without server receipts (``--github
 verdict is advisory and ``report`` refuses it.
 
 ``run --dry-run`` (CI): `FakeBackend`, a fake grader, `FAKE_TASKS`, a frozen copy of the committed
-``HEAD`` without tag checks, a scripted quota in the workspace's own account directory (the real
-account is never touched), a virtual clock, a temporary bare repository as the anchors remote,
+``HEAD`` without tag checks, its own account-lock directory in the workspace (the real account is
+never touched), a virtual clock, a temporary bare repository as the anchors remote,
 ``n_boot`` = `DRY_N_BOOT` and ``n_sim`` = `DRY_N_SIM`. Without ``--stage`` it runs the whole
 pipeline: screening, grade, analyse, power, confirmation, gate (advisory, then with receipts
 simulated from the temporary remote), report. A dry-run workspace never publishes.
@@ -221,7 +220,7 @@ class Workspace:
 
     @property
     def account(self) -> Path:
-        """The quota account: the workspace's own scripted one for a dry run, else the real
+        """The account-lock root: the workspace's own directory for a dry run, else the real
         account-wide directory (`bench.budget.default_account_dir`)."""
         return self.root / "dry-account" if self.dry_run else default_account_dir()
 
@@ -1641,7 +1640,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reason", required=True)
     p.set_defaults(fn=cmd_invalidate)
 
-    p = sub.add_parser("status", parents=[common], help="progress, quota and breaker (no secrets)")
+    p = sub.add_parser("status", parents=[common], help="progress and breaker (no secrets)")
     p.set_defaults(fn=cmd_status)
 
     for name, fn, helptext in (

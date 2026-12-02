@@ -24,13 +24,13 @@ from typing import Any
 import pytest
 
 from bench import backends as bk
+from bench import budget as bd
 from bench import freeze as fz
 from bench import leak as lk
 from bench import pilot
 from bench import pilot_plan as pp
 from bench import pilot_state as ps
 from bench import pilot_verdict as pv
-from bench import budget as bd
 from bench import streamjson as sj
 from bench import tasks as tk
 

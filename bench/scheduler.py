@@ -8,17 +8,19 @@ unrunnable the task is graded (Task 8's ``grade_task``), then its image is remov
 ``keep_images`` holds it, then a ``graded`` record is appended.
 
 Before every run: the frozen plugin is re-verified (`bench.freeze.verify`; a mismatch with the
-ledger header or the copy → ``plugin_changed``, no run), the free disk must be >= 30 GB (else a
-``pause`` record with ``infra_fail/disk`` and ``paused_disk``; never a breaker count) and the
-quota decision must say go (`bench.quota.decide`: weekly → stop; five-hour / window cap → sleep
-until the reset with ``wait``, else pause). The disk floor is checked again before grading.
+ledger header or the copy → ``plugin_changed``, no run) and the free disk must be >= 30 GB (else
+a ``pause`` record with ``infra_fail/disk`` and ``paused_disk``; never a breaker count). A
+confirmation block is paced before it starts (`pace_cap`/`pace_allows`: at most
+``4 x (floor((now - t0) / 5 h) + 1)`` graded runs; with ``wait`` the scheduler sleeps to the next
+window, else ``paused_pace``); screening has no pace (D7). The disk floor is checked again before
+grading.
 
 Typed outcomes: ``ok`` / ``agent_fail`` are final and their learner state is promoted to the
 stream; ``infra_fail`` is never final and never promoted. ``infra_fail/{load,api,proxy,docker,
 unknown}`` is retried up to `bench.ledger.MAX_INFRA_ATTEMPTS` per key, then the key is
 unrunnable (its task leaves every pairing: `bench.stats.summarise` excludes it);
-``infra_fail/rate`` re-queues without an attempt (the quota check then waits or stops; a rate
-failure without a usable reading is recorded as a rejected limit of unknown kind: fail safe);
+``infra_fail/rate`` re-queues without a counted attempt (with ``wait`` sleep 15 min and retry,
+else ``paused_rate``; the third rate failure in a row over all keys also pauses, D7);
 ``infra_fail/auth`` and ``infra_fail/leak`` stop at once. `Breaker`: 3 consecutive counted
 infra failures pause the campaign. The breaker starts fresh on every invocation (the owner
 resumes after looking).
@@ -29,12 +31,11 @@ crash after it re-derives the promotion from the run's own ``state-out`` (`promo
 idempotent; the stream keeps only its last promoted state); a final key is never rerun; a
 graded block is not graded again (grading itself is idempotent too).
 
-Quota state is account-wide (fix round 1, I1): run starts and readings go to the
-`bench.quota.Account` journal under the fixed bench state directory, shared by every ledger,
-stage, campaign and workspace; the scheduler holds the exclusive account lock for its whole life
-(a second scheduler anywhere refuses to start: `SchedulerBusy`). ``<workspace>/bench.lock`` is
-held only around each agent container (grading takes it itself, in the same process, after the
-run released it; it never runs while an agent container runs).
+The scheduler holds the exclusive account lock (`bench.budget.account_lock`, under the fixed bench
+state directory shared by every ledger, stage, campaign and workspace) for its whole life, so a
+second scheduler anywhere refuses to start (`SchedulerBusy`). ``<workspace>/bench.lock`` is held
+only around each agent container (grading takes it itself, in the same process, after the run
+released it; it never runs while an agent container runs).
 
 Real campaigns (`bench.backends.DockerBackend`) run on macOS or Linux only: on Windows
 `run_campaign` refuses to start (`UnsupportedHost`) before taking any lock or writing anything.

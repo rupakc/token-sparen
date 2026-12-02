@@ -968,6 +968,28 @@ def test_confirmation_runs_carry_the_plan_hash(tmp_path: Path) -> None:
     assert all("plan_sha256" not in r for r in base.records())
 
 
+def test_confirmation_pace_pauses_without_wait(tmp_path: Path) -> None:
+    """D7 pace: without --wait, a confirmation campaign of more than 4 runs pauses with
+    paused_pace once the first five-hour window's cap of 4 graded runs is reached."""
+    from bench import stages
+    from bench.power import FlipModel, PowerPlan
+
+    base = _ledger(tmp_path / "s")
+    acct = tmp_path / "s" / "account"
+    led = lg.Ledger(tmp_path / "ledger.jsonl", header=base.header | {"stage": "confirmation"})
+    keys = [replace(k, stage="confirmation") for k in _keys()]
+    spec = stages.StageSpec("confirmation", ("a", "b"), (), (0,), "sonnet", tuple(TASKS))
+    plan = stages.ConfirmationPlan(
+        spec, "powered", PowerPlan(4, 1, 0.9, "powered"), FlipModel(0.1, 0.05, 4, 0.1, 0.2), ()
+    )
+    stages.write_plan(led, plan, plugin_version="1.0.0", price_confirmed_on="2026-11-20")
+    status = _run(tmp_path, ScriptBackend(), keys, led, account=acct, clock=Clock(), wait=False)
+    assert status == "paused_pace"
+    graded = sum(1 for r in led.records() if r["kind"] == "end" and r["status"] in lg.GRADED)
+    assert graded == 4  # the first window's cap; the rest wait for a later window
+    assert [r["reason"] for r in led.records() if r["kind"] == "pause"][-1] == "pace"
+
+
 def e4_end_record(tmp_path: Path) -> dict[str, Any]:
     """The `end` record of one finished run whose metrics come from a recorded stream."""
     here = Path(__file__).parent / "fixtures"
