@@ -212,8 +212,16 @@ def container_name(key_id: str, attempt: int) -> str:
     return "tsb-" + hashlib.sha256(key_id.encode("utf-8")).hexdigest()[:12] + f"-a{attempt}"
 
 
+def docker_client_env() -> dict[str, str]:
+    """The explicit docker-client environment: the `CLIENT_ENV_KEYS` subset of the process
+    environment (``PATH`` so the CLI resolves, ``DOCKER_HOST``/``DOCKER_CONTEXT``/… so it reaches
+    the right daemon) and **nothing else**, so an exported credential never enters a docker
+    subprocess. Used by the host probe and by crash recovery (which has no `DockerBackend`)."""
+    return {k: os.environ[k] for k in CLIENT_ENV_KEYS if k in os.environ}
+
+
 def _host_probe(runner: Runner, *args: str) -> str:
-    proc = runner(["docker", *args], dict(os.environ), DOCKER_TIMEOUT_S)
+    proc = runner(["docker", *args], docker_client_env(), DOCKER_TIMEOUT_S)
     if proc.returncode != 0:
         raise BackendError(f"docker {args[0]} failed ({proc.returncode})")
     return proc.stdout.strip()

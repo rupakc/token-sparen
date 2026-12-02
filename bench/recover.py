@@ -15,10 +15,9 @@ cannot be confirmed gone. The host check runs first (D1 line 174)."""
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 
-from bench.backends import CLIENT_ENV_KEYS, Runner, host_check
+from bench.backends import Runner, container_name, docker_client_env, host_check
 from bench.budget import Budget, fingerprint
 from bench.leak import leak_stop, quarantine, scan_for_key
 from bench.proxy_factory import close_run, settle_open_full, write_run_stop
@@ -28,26 +27,24 @@ class RecoveryRefused(Exception):
     """The open run cannot be recovered with what was given; nothing was written."""
 
 
-def _docker_env() -> dict[str, str]:
-    """The explicit docker-client environment (same `CLIENT_ENV_KEYS` subset the backend uses):
-    `PATH` so the CLI resolves, plus `DOCKER_HOST`/`DOCKER_CONTEXT`/… so it reaches the right
-    daemon. An empty env would leave ``docker`` unfound and refuse every recovery on a real host."""
-    return {k: os.environ[k] for k in CLIENT_ENV_KEYS if k in os.environ}
+def _listed(runner: Runner, env: dict[str, str], flt: str) -> list[str]:
+    proc = runner(["docker", "ps", "-aq", "--filter", flt], env, 300.0)
+    if proc.returncode != 0:
+        raise RecoveryRefused(f"docker ps failed ({proc.returncode}); not recovering")
+    return [line for line in proc.stdout.split() if line]
 
 
-def _confirm_container_gone(runner: Runner, key_id: str) -> None:
-    """Remove any leftover container of this run's key and confirm none remains (else refuse,
-    having written nothing to the journal)."""
-    label = f"label=tsb.key={key_id}"
-    env = _docker_env()
-    listed = runner(["docker", "ps", "-aq", "--filter", label], env, 300.0)
-    ids = [line for line in listed.stdout.split() if line]
-    if listed.returncode != 0:
-        raise RecoveryRefused(f"docker ps failed ({listed.returncode}); not recovering")
+def _confirm_container_gone(runner: Runner, key_id: str, name: str) -> None:
+    """Remove any leftover container of this run (by key **and** name, as the live teardown does)
+    and confirm none remains (else refuse, having written nothing to the journal)."""
+    env = docker_client_env()
+    ids = _listed(runner, env, f"label=tsb.key={key_id}")
     if ids:
         runner(["docker", "rm", "-f", *ids], env, 300.0)
-    left = runner(["docker", "ps", "-aq", "--filter", label], env, 300.0)
-    if left.returncode != 0 or [line for line in left.stdout.split() if line]:
+    runner(["docker", "rm", "-f", name], env, 300.0)
+    left = _listed(runner, env, f"label=tsb.key={key_id}")
+    left += _listed(runner, env, f"name=^/?{name}$")
+    if left:
         raise RecoveryRefused(f"a container of {key_id!r} could not be confirmed gone")
 
 
@@ -67,7 +64,7 @@ def recover_open_run(
         raise RecoveryRefused("the workspace is not this campaign's; not recovering")
     if fingerprint(state.salt, key) != run.fingerprint:
         raise RecoveryRefused("the key's fingerprint is not this run's; not recovering")
-    _confirm_container_gone(runner, run.key_id)
+    _confirm_container_gone(runner, run.key_id, container_name(run.key_id, run.attempt))
     # from here the writes mirror DockerBackend._teardown, reusing the shared helpers
     settle_open_full(budget, run_id, reason="crash")
     run_dir = workspace / run.run_dir
