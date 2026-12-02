@@ -37,7 +37,6 @@ STATE = "st"
 TASKS = {
     t.instance_id: replace(t, image=f"img-{t.instance_id}:latest") for t in tk.FAKE_TASKS
 }  # alpha-1, alpha-2, beta-1, beta-2 (two repos, commit order 1 then 2)
-POLICY = qt.QuotaPolicy(max_runs_per_window=1000)
 
 
 def _arm(name: str, state: str = "stream") -> am.Arm:
@@ -198,7 +197,6 @@ def _run(
     *,
     clock: Clock | None = None,
     grader: Any = None,
-    policy: qt.QuotaPolicy | None = POLICY,
     wait: bool = False,
     keep: frozenset[str] = frozenset(),
     frozen: fz.FrozenPlugin | None = None,
@@ -216,7 +214,6 @@ def _run(
         tasks=tasks,
         workspace=tmp,
         frozen=frozen,
-        policy=policy,
         grader=grader or Grades(),
         keep_images=keep,
         clock=clock,
@@ -709,8 +706,6 @@ def test_plugin_change_refuses_run(tmp_path: Path) -> None:
 def test_exit_codes() -> None:
     assert sc.EXIT_CODES == {
         "complete": 0,
-        "paused_weekly": 3,
-        "paused_five_hour": 4,
         "paused_budget": 3,
         "paused_pace": 4,
         "paused_rate": 4,
@@ -724,16 +719,7 @@ def test_exit_codes() -> None:
         "stopped_proxy": 13,
         "stopped_billing": 14,
     }
-    # the D7 taxonomy (spec line 795)
-    for name, code in {
-        "paused_budget": 3,
-        "paused_pace": 4,
-        "paused_rate": 4,
-        "stopped_budget": 12,
-        "stopped_proxy": 13,
-        "stopped_billing": 14,
-    }.items():
-        assert sc.EXIT_CODES[name] == code
+    assert "paused_weekly" not in sc.EXIT_CODES and "paused_five_hour" not in sc.EXIT_CODES
 
 
 def test_unknown_task_or_arm_leaves_campaign_incomplete(tmp_path: Path) -> None:
@@ -766,8 +752,10 @@ def test_uncalibrated_stream_events_never_stop_the_campaign(tmp_path: Path) -> N
 
     led = _ledger(tmp_path)
     assert _run(tmp_path, ScriptBackend(plan), _keys(), led) == "complete"
-    logged = [r for r in led.records() if r["kind"] == "quota"]
-    assert len(logged) == 16 and all(r["utilization_pct"] is None for r in logged)
+    # D7 line 797: the scheduler writes no `quota` ledger records; the events stay in the metrics.
+    assert not [r for r in led.records() if r["kind"] == "quota"]
+    ends = [r for r in led.records() if r["kind"] == "end"]
+    assert ends and all(e["metrics"]["rate_limits"] for e in ends)
 
 
 def test_invalidated_stream_head_rerun_carries_new_state(tmp_path: Path) -> None:

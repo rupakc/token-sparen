@@ -75,22 +75,12 @@ from bench.budget import AccountBusy, account_lock, default_account_dir
 from bench.classify import RunStatus
 from bench.freeze import FrozenPlugin, FrozenPluginChanged, verify
 from bench.ledger import GRADED, Ledger, LedgerError, RunKey, sha256_text
-from bench.quota import (
-    Account,
-    QuotaPolicy,
-    QuotaReading,
-    Unit,
-    reading_from_rate_limit,
-    reading_record,
-)
 from bench.streamjson import run_cost
 from bench.tasks import Task
 from token_sparen.store.jsonstore import locked
 
 CampaignStatus = Literal[
     "complete",
-    "paused_five_hour",
-    "paused_weekly",
     "paused_budget",
     "paused_pace",
     "paused_rate",
@@ -107,8 +97,6 @@ CampaignStatus = Literal[
 EXIT_CODES: dict[CampaignStatus, int] = {
     "complete": 0,
     # D7 (spec line 795): a run start refused for lack of scope funds / pace / rate.
-    "paused_weekly": 3,
-    "paused_five_hour": 4,
     "paused_budget": 3,
     "paused_pace": 4,
     "paused_rate": 4,
@@ -298,7 +286,6 @@ class _Campaign:
         tasks: Mapping[str, Task],
         workspace: Path,
         frozen: FrozenPlugin | None,
-        policy: QuotaPolicy | None,
         grader: TaskGrader,
         keep_images: frozenset[str],
         clock: Callable[[], float],
@@ -306,18 +293,15 @@ class _Campaign:
         wait: bool,
         settings: RunSettings,
         problems: Mapping[str, str],
-        unit: Unit | None | Literal["module"],
         breaker_limit: int,
-        account: Account,
         gold_ok: Collection[str],
         one_sided_retries: int,
     ) -> None:
         self.backend, self.ledger, self.arms, self.tasks = backend, ledger, arms, tasks
-        self.workspace, self.frozen, self.policy, self.grader = workspace, frozen, policy, grader
+        self.workspace, self.frozen, self.grader = workspace, frozen, grader
         self.keep, self.clock, self.sleep, self.wait = keep_images, clock, sleep, wait
-        self.settings, self.problems, self.unit = settings, problems, unit
+        self.settings, self.problems = settings, problems
         self.breaker = Breaker(breaker_limit)
-        self.account = account
         self._consecutive_rate = 0  # in-memory, per invocation (D7 rate handling)
         self.gold_ok, self.one_sided_retries = frozenset(gold_ok), one_sided_retries
         self.campaign = ledger.campaign
@@ -575,7 +559,6 @@ class _Campaign:
             problem_statement=self.problems.get(task.instance_id, ""),
         )
         plan_sha = self._plan_sha256(key)
-        self.account.record_start(key.id, at=self.clock())
         self.ledger.append(
             {
                 "kind": "start",
@@ -604,16 +587,7 @@ class _Campaign:
     ) -> None:
         now = self.clock()
         m = out.metrics
-        rate_limits = m.rate_limits if m is not None else []
-        readings = [reading_from_rate_limit(rl, at=now, unit=self.unit) for rl in rate_limits]
-        if out.status == ("infra_fail", "rate") and not any(r.rejected for r in readings):
-            readings.append(QuotaReading(now, "stream", "unknown", None, None, "rejected"))
-        for reading in readings:
-            try:
-                self.account.record_reading(reading, now=now)
-            except ValueError:
-                pass  # an implausible stream event: logged in the ledger only
-            self.ledger.append(reading_record(reading))
+        # Stream rate-limit events stay in the metrics and no longer decide anything (D7 line 797).
         kind, sub = out.status
         graded = kind in ("ok", "agent_fail")
         uses_plugin = arm.uses_frozen_plugin and self.frozen is not None
@@ -670,7 +644,6 @@ def run_campaign(
     tasks: Mapping[str, Task],
     workspace: Path,
     frozen: FrozenPlugin | None,
-    policy: QuotaPolicy | None,
     grader: TaskGrader,
     keep_images: frozenset[str],
     clock: Callable[[], float] = time.time,
@@ -678,7 +651,6 @@ def run_campaign(
     wait: bool = False,
     settings: RunSettings = RunSettings(),
     problems: Mapping[str, str] | None = None,
-    unit: Unit | None | Literal["module"] = "module",
     breaker_limit: int = 3,
     account: Path | None = None,
     gold_ok: Collection[str] = frozenset(),
@@ -687,12 +659,11 @@ def run_campaign(
     """Run (or resume) ``keys`` of the ledger's campaign stage; see the module docstring.
     Keys of another campaign or stage, or naming an unknown task or arm, are skipped and the
     result is then at best ``incomplete``. Raises `UnsupportedHost` for a Docker backend on
-    Windows. ``policy=None`` (API-billed runs, the 0.x preview only): no quota check, and a rate
-    failure stops the campaign."""
+    Windows. ``account`` is the account-lock root (one scheduler per account); confirmation runs
+    are paced and a rate failure is handled in-memory (D7)."""
     require_benchmark_host(backend)
     _private_dir(workspace)
     root = default_account_dir() if account is None else account
-    acct = Account(root)
     try:
         hold = account_lock(root)
         hold.__enter__()
@@ -707,7 +678,6 @@ def run_campaign(
             tasks=tasks,
             workspace=workspace,
             frozen=frozen,
-            policy=policy,
             grader=grader,
             keep_images=keep_images,
             clock=clock,
@@ -715,9 +685,7 @@ def run_campaign(
             wait=wait,
             settings=settings,
             problems=problems or {},
-            unit=unit,
             breaker_limit=breaker_limit,
-            account=acct,
             gold_ok=gold_ok,
             one_sided_retries=one_sided_retries,
         ).run()

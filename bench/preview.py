@@ -128,7 +128,6 @@ def run_preview(
         tasks={t.instance_id: t for t in tasks},
         workspace=ws.stage_dir(STAGE) / "work",
         frozen=frozen,
-        policy=None,
         grader=_grade_later,
         keep_images=frozenset(t.image for t in tasks),
         clock=time.time,

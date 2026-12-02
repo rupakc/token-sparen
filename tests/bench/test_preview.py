@@ -95,4 +95,4 @@ def test_preview_is_only_the_two_core_arms_and_44_tasks() -> None:
     assert pv.ARMS == ("baseline", "token-sparen")
     assert len(pv.mini_tasks()) == 44
     assert pv.STAGE == "screening" and pv.CAMPAIGN == "preview"
-    assert "paused_five_hour" in sc.EXIT_CODES
+    assert "paused_rate" in sc.EXIT_CODES  # a rate failure stops the preview run (D7)

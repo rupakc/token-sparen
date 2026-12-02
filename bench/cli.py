@@ -616,14 +616,6 @@ class VirtualClock:
         _write_json(self.path, {"t": self.t})
 
 
-def _scripted_readings(account: Account, now: float) -> None:
-    """The dry run's owner readings: well under both stops, a fresh five-hour window."""
-    account.record_reading(QuotaReading(now, "owner", "weekly", 10.0, now + 7 * 86400.0), now=now)
-    account.record_reading(
-        QuotaReading(now, "owner", "five_hour", 10.0, now + FIVE_HOURS_S), now=now
-    )
-
-
 # --------------------------------------------------------------------------- rig
 
 
@@ -640,14 +632,12 @@ class Rig:
     keep_images: frozenset[str]
     claude_code_version: str
     pins: Mapping[str, str]
-    after_sleep: Callable[[float], None] = lambda _now: None
     virtual: VirtualClock | None = None
     gold_ok: Collection[str] = field(default_factory=frozenset)
 
 
 def _dry_rig(ws: Workspace) -> Rig:
     clock = VirtualClock(ws.root / "dry-clock.json")
-    account = Account(ws.account)
     environ = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
     _dry_preflight(ws)
     return Rig(
@@ -660,7 +650,6 @@ def _dry_rig(ws: Workspace) -> Rig:
         keep_images=frozenset(),
         claude_code_version=DRY_CLAUDE_CODE_VERSION,
         pins={},
-        after_sleep=lambda now: _scripted_readings(account, now),
         virtual=clock,
         gold_ok=preflight_ok(ws.grading),
     )
@@ -972,10 +961,7 @@ def _run_stage(
 
     def sleep(seconds: float) -> None:
         heartbeat_sleep(seconds, rig.sleep, beat)
-        rig.after_sleep(rig.clock())
 
-    if rig.virtual is not None:
-        rig.after_sleep(rig.clock())
     try:
         status = sc.run_campaign(
             keys,
@@ -985,7 +971,6 @@ def _run_stage(
             tasks={t.instance_id: t for t in tasks},
             workspace=ws.stage_dir(stage) / "work",
             frozen=frozen,
-            policy=QuotaPolicy(),
             grader=grader,
             keep_images=rig.keep_images,
             clock=rig.clock,
