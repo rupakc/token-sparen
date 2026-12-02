@@ -147,13 +147,16 @@ stays in `quota.py` (minus `hold`) — `cmd_calibrate` still uses it.
 ```python
 def test_account_lock_is_exclusive(tmp_path):
     from bench import budget
+
     with budget.account_lock(tmp_path):
         with pytest.raises(budget.AccountBusy):
             with budget.account_lock(tmp_path):
                 pass
 
+
 def test_default_account_dir_prefers_env(tmp_path, monkeypatch):
     from bench import budget
+
     monkeypatch.setenv(budget.ACCOUNT_ENV, str(tmp_path / "x"))
     assert budget.default_account_dir() == tmp_path / "x"
 ```
@@ -241,15 +244,18 @@ commit is gated on a green full `pytest tests/bench/test_scheduler.py`.
 def test_pace_cap_before_first_start_is_four():
     assert sc.pace_cap(now=1000.0, t0=None) == 4
 
+
 def test_pace_cap_grows_by_four_each_five_hours():
     t0 = 1000.0
     assert sc.pace_cap(t0, t0) == 4
     assert sc.pace_cap(t0 + 18000 - 1, t0) == 4
-    assert sc.pace_cap(t0 + 18000, t0) == 8     # boundary -> next window
+    assert sc.pace_cap(t0 + 18000, t0) == 8  # boundary -> next window
     assert sc.pace_cap(t0 + 36000, t0) == 12
+
 
 def test_pace_cap_clamps_future_t0():
     assert sc.pace_cap(now=1000.0, t0=5000.0) == 4
+
 
 def test_pace_allows_blocks_a_full_window():
     assert sc.pace_allows(4, 0, now=1000.0, t0=1000.0) is False
@@ -328,10 +334,10 @@ corrects an earlier draft that called a rate retry an ordinary attempt.) Record 
 - [ ] **Step 1: Write the failing tests:**
 
 ```python
-def test_rate_failure_without_wait_pauses_rate(): ...        # one rate end, wait=False -> paused_rate
+def test_rate_failure_without_wait_pauses_rate(): ...  # one rate end, wait=False -> paused_rate
 def test_third_consecutive_rate_failure_pauses_even_with_wait(): ...  # 3 rate ends, wait=True -> paused_rate; sleep called twice
-def test_a_non_rate_status_resets_the_rate_counter(): ...    # rate, rate, graded, rate -> no pause
-def test_rate_retry_is_an_ordinary_new_attempt(): ...        # rate(wait) then graded -> key retried, a new ledger start written
+def test_a_non_rate_status_resets_the_rate_counter(): ...  # rate, rate, graded, rate -> no pause
+def test_rate_retry_is_an_ordinary_new_attempt(): ...  # rate(wait) then graded -> key retried, a new ledger start written
 ```
 
 - [ ] **Step 2: Run to verify they fail** — `pytest tests/bench/test_scheduler.py -k rate -v`.
