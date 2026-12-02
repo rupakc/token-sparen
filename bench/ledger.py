@@ -98,8 +98,8 @@ RECORD_KINDS = frozenset(
 GRADED = frozenset({"ok", "agent_fail"})
 MAX_INFRA_ATTEMPTS = 3
 # infra sub-statuses that never count as an attempt: re-queued, paused or stopped for a
-# cause that is not the key's (rate, disk floor, an expired token, a leak)
-NOT_AN_ATTEMPT = frozenset({"rate", "disk", "auth", "leak"})
+# cause that is not the key's (rate, disk floor, an expired token, a leak, a billing cut-off/stop)
+NOT_AN_ATTEMPT = frozenset({"rate", "disk", "auth", "leak", "billing"})
 LOCK_TIMEOUT_S = 30.0
 # the stage whose graded runs are never reopened (M5 Task 10 ruling N3) and whose records are
 # hash-chained (ruling N4): each carries the sha256 of the previous record
@@ -535,7 +535,22 @@ def _final_of(ends: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
+def _internal_proxy(e: Mapping[str, Any]) -> bool:
+    """An E4 internal proxy error (D6): sub-status ``proxy`` with ``proxy_reason == "internal"``.
+    It is campaign-stopping, so it never counts toward the retry breaker."""
+    proxy = e.get("proxy")
+    return (
+        e.get("sub") == "proxy"
+        and isinstance(proxy, Mapping)
+        and proxy.get("proxy_reason") == "internal"
+    )
+
+
 def _infra_count(ends: list[dict[str, Any]]) -> int:
     return sum(
-        1 for e in ends if e.get("status") == "infra_fail" and e.get("sub") not in NOT_AN_ATTEMPT
+        1
+        for e in ends
+        if e.get("status") == "infra_fail"
+        and e.get("sub") not in NOT_AN_ATTEMPT
+        and not _internal_proxy(e)
     )

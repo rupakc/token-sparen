@@ -258,3 +258,49 @@ def test_final_runs_refuses_a_changed_patch(tmp_path: Path) -> None:
     led.append(rec)
     with pytest.raises(lg.LedgerError, match="patch"):
         led.final_runs("screening")
+
+
+# --- E4 D6 breaker recognition (outcomes, Task 4) ------------------------------------------
+
+
+def _proxy_end(sub: str, proxy_reason: str | None, at: float = 1.0) -> dict[str, Any]:
+    e = _end(KEY, "infra_fail", sub, at)
+    if proxy_reason is not None or sub == "proxy":
+        e["proxy"] = {"proxy_reason": proxy_reason}
+    return e
+
+
+def test_infra_count_counts_a_proxy_refused_run() -> None:
+    assert lg._infra_count([_proxy_end("proxy", "refused")]) == 1
+    assert lg._infra_count([_proxy_end("proxy", "no_route")]) == 1
+
+
+def test_infra_count_skips_a_proxy_internal_run() -> None:
+    assert lg._infra_count([_proxy_end("proxy", "internal")]) == 0
+
+
+def test_infra_count_skips_a_billing_run() -> None:
+    assert lg._infra_count([_proxy_end("billing", "provider")]) == 0
+
+
+def test_infra_count_counts_an_old_proxy_end_without_a_reason() -> None:
+    # a pre-D6 record (sub "proxy", no proxy object) counts as an attempt, as today
+    old = _end(KEY, "infra_fail", "proxy", 1.0)
+    assert lg._infra_count([old]) == 1
+
+
+def test_billing_is_an_infra_substatus() -> None:
+    from bench import classify as cl
+
+    assert "billing" in cl.INFRA_SUBSTATUSES
+
+
+def test_agent_fail_budget_is_graded_not_an_infra_attempt(tmp_path: Path) -> None:
+    # a capped run is graded (agent_fail): per the ledger's "final outcome = last end with status
+    # ok/agent_fail" rule it is a final graded failure, so it is never an infra exclusion/attempt
+    budget = _end(KEY, "agent_fail", "budget", 1.0)
+    assert lg._infra_count([budget]) == 0
+    led = _ledger(tmp_path)
+    led.append(budget)
+    final = led.final(KEY)
+    assert final is not None and final["status"] == "agent_fail" and final["sub"] == "budget"

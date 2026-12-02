@@ -37,7 +37,7 @@ from bench.streamjson import RunMetrics, unpriced_models
 
 RunStatus = tuple[Literal["ok", "agent_fail", "infra_fail"], str]
 INFRA_SUBSTATUSES = frozenset(
-    {"leak", "docker", "auth", "rate", "api", "proxy", "load", "disk", "unknown"}
+    {"leak", "docker", "auth", "rate", "api", "proxy", "billing", "load", "disk", "unknown"}
 )
 DOCKER_EXITS = frozenset({125, 126, 127})
 FROZEN_MOUNT = "/opt/plugin/token-sparen"  # Task 6 `--plugin-dir`
