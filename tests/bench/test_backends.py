@@ -1272,6 +1272,7 @@ def test_proxy_other_leak_does_not_retire(tmp_path: Path, ok_host: None) -> None
     assert budget.view().retired == frozenset()  # other_leak does not retire
 
 
+@pytest.mark.skipif(os.name == "nt", reason="chmod(0) does not deny owner read on Windows")
 def test_proxy_unscanned_retires(
     tmp_path: Path, ok_host: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
