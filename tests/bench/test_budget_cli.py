@@ -482,3 +482,41 @@ def test_status_warns_on_new_and_broken_without_a_traceback(
     cli._write_json(ws_lost / "budget.json", {"host_id": "a", "budget_id": "b", "campaign": "m5"})
     assert cli.main(["budget", "status", "--out", str(ws_lost)]) == 0
     assert "warning" in capsys.readouterr().out.lower()
+
+
+# --- Task 5: budget end-campaign ----------------------------------------------------------------
+
+
+def _end_campaign(ws: cli.Workspace, campaign: str = "m5", reason: str = "owner decision") -> int:
+    return cli.main(
+        [
+            "budget",
+            "end-campaign",
+            "--out",
+            str(ws.root),
+            "--campaign",
+            campaign,
+            "--reason",
+            reason,
+        ]
+    )
+
+
+def test_end_campaign_writes_record_then_refuses_a_second(tmp_path: Path, home: Path) -> None:
+    account = _account(home)
+    ws = _ws(tmp_path)
+    _seed_ready(account, ws)
+    assert _end_campaign(ws) == 0
+    ends = [r for r in _records(account) if r["kind"] == "campaign_end"]
+    assert len(ends) == 1 and ends[0]["text"] == "owner decision"
+    assert _end_campaign(ws) == 2  # already ended
+    assert len([r for r in _records(account) if r["kind"] == "campaign_end"]) == 1
+
+
+def test_end_campaign_refused_while_the_account_lock_is_held(tmp_path: Path, home: Path) -> None:
+    account = _account(home)
+    ws = _ws(tmp_path)
+    _seed_ready(account, ws)
+    with bd.account_lock(account):
+        assert _end_campaign(ws) == 2
+    assert not any(r["kind"] == "campaign_end" for r in _records(account))

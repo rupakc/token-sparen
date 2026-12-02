@@ -27,7 +27,7 @@ from typing import Any, Literal
 from bench import budget as bd
 from bench import cli, streamjson
 from bench import proxy_policy as pp
-from bench.budget import Budget, State, new_id
+from bench.budget import AccountBusy, Budget, State, account_lock, new_id
 from bench.budget_log import (
     JournalError,
     JournalFailed,
@@ -368,7 +368,24 @@ def cmd_budget_status(args: argparse.Namespace) -> int:
 
 
 def cmd_budget_end_campaign(args: argparse.Namespace) -> int:
-    raise NotImplementedError
+    account = _require_real_state(os.environ)
+    ws = cli.open_workspace(args)
+    campaign, reason = args.campaign, args.reason
+
+    def build(state: State) -> dict[str, Any]:
+        return {"kind": "campaign_end", "budget_id": _budget_id(state, campaign), "text": reason}
+
+    try:
+        with account_lock(account):  # the account lock first (spec D1 l.171), then the journal
+            if _budget_state(ws, account) != "ready":
+                raise CliError("budget end-campaign needs a ready campaign with no open run")
+            Budget(account).write(build)
+    except AccountBusy as exc:  # a RuntimeError, not a JournalError: map it explicitly
+        raise CliError(f"a scheduler holds the bench account lock; stop it first ({exc})") from exc
+    except JournalError as exc:
+        raise CliError(f"budget end-campaign refused: {exc}") from exc
+    print(f"budget end-campaign: {campaign} is ended for good ({reason})")
+    return 0
 
 
 def cmd_budget_clear_stop(args: argparse.Namespace) -> int:
