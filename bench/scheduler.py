@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import os
 import secrets
 import shutil
@@ -73,16 +74,14 @@ from bench.backends import (
 from bench.budget import AccountBusy, account_lock, default_account_dir
 from bench.classify import RunStatus
 from bench.freeze import FrozenPlugin, FrozenPluginChanged, verify
-from bench.ledger import Ledger, LedgerError, RunKey, sha256_text
+from bench.ledger import GRADED, Ledger, LedgerError, RunKey, sha256_text
 from bench.quota import (
     Account,
     QuotaPolicy,
     QuotaReading,
     Unit,
-    decide,
     reading_from_rate_limit,
     reading_record,
-    window_bounds,
 )
 from bench.streamjson import run_cost
 from bench.tasks import Task
@@ -128,8 +127,25 @@ DISK_FLOOR_GB = 30.0
 BENCH_LOCK = "bench"  # the shared one-container lock `bench.lock` (grading takes it too)
 BENCH_LOCK_TIMEOUT_S = 6 * 3600.0
 WAIT_MARGIN_S = 60.0
+FIVE_HOURS_S = 18000.0  # the pace window (D7 lines 800-808); 5 h
+RATE_RETRY_SLEEP_S = 900.0  # a rate failure with --wait sleeps 15 min, then retries (D7 line 792)
+MAX_CONSECUTIVE_RATE = 3  # the third rate failure in a row, over all keys, pauses
 BREAKER_EXEMPT = frozenset({"rate", "disk"})
 _STOP_AT_ONCE: dict[str, CampaignStatus] = {"auth": "stopped_auth", "leak": "stopped_leak"}
+
+
+def pace_cap(now: float, t0: float | None) -> int:
+    """The D7 confirmation pace ceiling: ``4 × (floor((now − t0) / 5 h) + 1)``, which is 4 before
+    the first ``start`` (``t0 is None``) and never below 4 (a future ``t0`` from clock skew)."""
+    if t0 is None or now <= t0:
+        return 4
+    return 4 * (math.floor((now - t0) / FIVE_HOURS_S) + 1)
+
+
+def pace_allows(graded_so_far: int, unfinished_in_block: int, now: float, t0: float | None) -> bool:
+    """Whether a confirmation block's new runs fit the pace (spec line 805): graded runs so far
+    plus the block's unfinished runs must not exceed ``pace_cap``."""
+    return graded_so_far + unfinished_in_block <= pace_cap(now, t0)
 
 
 _HOST_OS = os.name  # a module constant so tests can stand in for Windows
@@ -302,6 +318,7 @@ class _Campaign:
         self.settings, self.problems, self.unit = settings, problems, unit
         self.breaker = Breaker(breaker_limit)
         self.account = account
+        self._consecutive_rate = 0  # in-memory, per invocation (D7 rate handling)
         self.gold_ok, self.one_sided_retries = frozenset(gold_ok), one_sided_retries
         self.campaign = ledger.campaign
         self.stage = str(ledger.header["stage"])
@@ -399,6 +416,7 @@ class _Campaign:
 
     def _block(self, iid: str) -> None:
         task = self.tasks[iid]
+        self._pace_gate(iid)
         ensured = False
         while True:
             pending = [k for k in self.blocks[iid] if not self.resolved(k)]
@@ -465,31 +483,38 @@ class _Campaign:
             raise _Stop("paused_disk")
 
     def _checks(self, key: RunKey | None = None) -> None:
-        """Plugin, disk and quota before a run (sleeping through five-hour waits)."""
+        """Plugin and disk before a run. Budget gating is the next part's run_open admission;
+        confirmation pace is gated once per block in `_pace_gate` (D7)."""
+        if self.frozen is not None:
+            try:
+                verify(self.frozen)
+            except FrozenPluginChanged as exc:
+                self._pause("plugin_changed", detail=str(exc)[:500])
+                raise _Stop("plugin_changed") from exc
+        self._disk_floor(key)
+
+    def _pace_gate(self, iid: str) -> None:
+        """Confirmation only (D7 lines 800-808): before a block's new runs start, hold until the
+        graded runs so far plus this block's unfinished runs fit the pace. Screening has no pace.
+        With ``--wait`` sleep to the next five-hour window; otherwise stop with `paused_pace`."""
+        if self.stage != "confirmation":
+            return
         while True:
-            if self.frozen is not None:
-                try:
-                    verify(self.frozen)
-                except FrozenPluginChanged as exc:
-                    self._pause("plugin_changed", detail=str(exc)[:500])
-                    raise _Stop("plugin_changed") from exc
-            self._disk_floor(key)
-            if self.policy is None:  # billed by API key: no subscription quota
-                return
+            records = self.ledger.records()
+            starts = [float(r["at"]) for r in records if r.get("kind") == "start"]
+            t0 = min(starts) if starts else None
+            graded_so_far = sum(
+                1 for r in records if r.get("kind") == "end" and r.get("status") in GRADED
+            )
+            unfinished = sum(1 for k in self.blocks[iid] if self.ledger.final(k) is None)
             now = self.clock()
-            readings = self.account.readings()  # account-wide (fix round 1, I1)
-            starts = self.account.starts()
-            start, _ = window_bounds(readings, now)
-            runs = sum(1 for at in starts if at >= start)
-            d = decide(readings, self.policy, now, runs, starts=starts)
-            if d.go:
+            if pace_allows(graded_so_far, unfinished, now, t0):
                 return
-            self._pause(d.reason, wait_until=d.wait_until)
-            if d.reason == "weekly":
-                raise _Stop("paused_weekly")
-            if not self.wait or d.wait_until is None:
-                raise _Stop("paused_five_hour")
-            self.sleep(max(0.0, d.wait_until - now) + WAIT_MARGIN_S)
+            self._pause("pace", graded=graded_so_far, unfinished=unfinished, cap=pace_cap(now, t0))
+            if not self.wait or t0 is None:
+                raise _Stop("paused_pace")
+            window = math.floor((now - t0) / FIVE_HOURS_S) + 1
+            self.sleep(max(0.0, t0 + window * FIVE_HOURS_S - now) + WAIT_MARGIN_S)
 
     def _state_in(self, key: RunKey, arm: Arm) -> Path:
         if arm.state != "stream":
@@ -617,10 +642,17 @@ class _Campaign:
         self.ledger.append(end)  # the commit point of the run
         if graded and arm.state == "stream" and out.state_out is not None:
             self._promote(key, end)
-        if self.policy is None and out.status == ("infra_fail", "rate"):
-            # without a quota check nothing would slow down the retries
-            self._pause("rate", key=key.id)
-            raise _Stop("paused_five_hour")
+        if out.status == ("infra_fail", "rate"):
+            # D7 (line 792): a rate failure is not a counted attempt. With --wait sleep 15 min and
+            # retry the key (it is unresolved, so the block re-queues it); otherwise, or on the
+            # third rate failure in a row over all keys, pause.
+            self._consecutive_rate += 1
+            self._pause("rate", key=key.id, consecutive=self._consecutive_rate)
+            if self._consecutive_rate >= MAX_CONSECUTIVE_RATE or not self.wait:
+                raise _Stop("paused_rate")
+            self.sleep(RATE_RETRY_SLEEP_S)
+            return
+        self._consecutive_rate = 0  # any other status resets the run (D7 line 792)
         if kind == "infra_fail" and sub in _STOP_AT_ONCE:
             self._pause(sub, key=key.id)
             raise _Stop(_STOP_AT_ONCE[sub])

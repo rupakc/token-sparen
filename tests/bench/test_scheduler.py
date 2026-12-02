@@ -22,9 +22,9 @@ from hypothesis import strategies as st
 
 from bench import arms as am
 from bench import backends as bk
+from bench import budget as bd
 from bench import freeze as fz
 from bench import ledger as lg
-from bench import budget as bd
 from bench import quota as qt
 from bench import scheduler as sc
 from bench import tasks as tk
@@ -392,30 +392,24 @@ SITES = ("run", "promote", "grade", "append")
 @settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     crashes=st.lists(st.tuples(st.integers(0, 14), st.sampled_from(SITES)), max_size=5),
-    infra=st.dictionaries(
-        st.integers(1, 16), st.sampled_from(["api", "load", "rate", "auth"]), max_size=5
-    ),
-    cap=st.integers(1, 5),
+    infra=st.dictionaries(st.integers(1, 16), st.sampled_from(["api", "load", "auth"]), max_size=5),
     invalidations=st.lists(st.tuples(st.integers(0, 8), st.integers(0, 7)), max_size=3),
 )
 def test_crash_resume_property(
     crashes: list[tuple[int, str]],
     infra: dict[int, str],
-    cap: int,
     invalidations: list[tuple[int, int]],
 ) -> None:
     """Crashes anywhere (in a run, in promotion, in grading, mid-append leaving a torn line),
-    typed infra failures, low per-window run caps and operator invalidations: resuming until
-    complete gives a final for every runnable key, every run started from the state of the
-    latest valid attempt of its predecessor at that moment, no final key ever rerun, unique
-    attempts and container names, never more than ``cap`` starts in any five-hour window,
-    and every task graded."""
+    typed infra failures and operator invalidations: resuming until complete gives a final for
+    every runnable key, every run started from the state of the latest valid attempt of its
+    predecessor at that moment, no final key ever rerun, unique attempts and container names,
+    and every task graded. (Budget/pace gating is not exercised here; D7 removed the quota
+    per-window cap — rate handling has its own tests.)"""
     with tempfile.TemporaryDirectory() as tmp_s:
         tmp = Path(tmp_s)
         clock = Clock()
         led = _ledger(tmp)
-        _owner(led, weekly=10.0, five=10.0, five_resets=None)
-        policy = qt.QuotaPolicy(max_runs_per_window=cap)
         counter = dict.fromkeys(SITES, 0)
         pending = sorted(crashes)
         active = {"on": False}
@@ -485,18 +479,12 @@ def test_crash_resume_property(
                 finals_before = {k.id for k in keys if led.final(k) is not None}
                 active["on"] = True
                 try:
-                    status = _run(tmp, backend, keys, led, grader=grade, clock=clock,
-                                  policy=policy, wait=True)  # fmt: skip
+                    status = _run(tmp, backend, keys, led, grader=grade, clock=clock, wait=True)
                 except Crash:
                     status = None
                 finally:
                     active["on"] = False
                 assert not finals_before & {r.key_id for r in backend.calls}
-                if status in ("paused_weekly", "paused_five_hour"):
-                    clock.t += 60
-                    _owner(led, weekly=10.0, five=10.0, at=clock.t, five_resets=None,
-                           weekly_resets=clock.t + 72 * H)  # fmt: skip
-                    clock.t += 1
                 if status == "complete" and not any(w > it for w, _ in invalidations):
                     break
         finally:
@@ -526,32 +514,42 @@ def test_crash_resume_property(
         started = [r for r in records if r["kind"] == "start"]
         assert len({(r["key"], r["attempt"]) for r in started}) == len(started)
         assert len({r["container"] for r in started}) == len(started)
-        account_starts = sorted(_account(led).starts())
-        for at in account_starts:
-            assert sum(1 for s in account_starts if at - 5 * H <= s <= at) <= cap
         assert {iid for iid, _ in grades.graded} == set(TASKS)
 
 
 # --- typed failures ------------------------------------------------------------------------
 
 
-def test_no_policy_skips_the_quota_and_stops_at_a_rate_failure(tmp_path: Path) -> None:
+def test_rate_failure_without_wait_pauses_rate(tmp_path: Path) -> None:
     led = _ledger(tmp_path)
-    failed: list[str] = []
+    backend = ScriptBackend(lambda req: "infra_fail/rate")
+    clock = Clock()
+    status = _run(tmp_path, backend, _keys(), led, clock=clock)
+    assert status == "paused_rate" and len(backend.calls) == 1 and clock.sleeps == []
+
+
+def test_third_consecutive_rate_failure_pauses_even_with_wait(tmp_path: Path) -> None:
+    led = _ledger(tmp_path)
+    backend = ScriptBackend(lambda req: "infra_fail/rate")  # always rate, across keys
+    clock = Clock()
+    status = _run(tmp_path, backend, _keys(("a", "b"), (0, 1)), led, clock=clock, wait=True)
+    assert status == "paused_rate"
+    assert len(clock.sleeps) == sc.MAX_CONSECUTIVE_RATE - 1  # slept before the 2nd and 3rd
+
+
+def test_a_non_rate_status_resets_the_rate_counter(tmp_path: Path) -> None:
+    led = _ledger(tmp_path)
+    calls = {"n": 0}
 
     def plan(req: bk.RunRequest) -> str:
-        if not failed:
-            failed.append(req.key_id)
-            return "infra_fail/rate"
-        return "ok/success"
+        calls["n"] += 1
+        # rate on calls 1,2,4,5: a success at call 3 resets the counter, so call 4 never makes
+        # the third rate in a row. Without the reset, call 4 would be the 3rd -> paused_rate.
+        return "infra_fail/rate" if calls["n"] in (1, 2, 4, 5) else "ok/success"
 
     backend = ScriptBackend(plan)
-    keys, clock = _keys(), Clock()
-    _account(led).record_reading(qt.QuotaReading(T0, "owner", "weekly", 99.0, None), now=T0)
-    status = _run(tmp_path, backend, keys, led, policy=None, clock=clock, wait=True)
-    assert status == "paused_five_hour" and len(backend.calls) == 1 and clock.sleeps == []
-    assert _run(tmp_path, backend, keys, led, policy=None, clock=clock) == "complete"
-    assert len(backend.calls) == 1 + len(keys)
+    keys = _keys(("a", "b"), (0, 1))
+    assert _run(tmp_path, backend, keys, led, clock=Clock(), wait=True) == "complete"
 
 
 def test_rate_requeues_without_attempt(tmp_path: Path) -> None:
@@ -574,32 +572,6 @@ def test_rate_requeues_without_attempt(tmp_path: Path) -> None:
     assert clock.sleeps and clock.sleeps[0] >= 600 - 60
     statuses = [e["sub"] for e in _ends(led) if e["key"] == key.id]
     assert statuses == ["rate", "success"]
-
-
-def test_rate_without_reset_blocks_until_owner_reading_or_backoff(tmp_path: Path) -> None:
-    clock = Clock()
-    calls = {"n": 0}
-
-    def plan(req: bk.RunRequest) -> str:
-        calls["n"] += 1
-        return "infra_fail/rate" if calls["n"] == 1 else "ok/success"
-
-    led = _ledger(tmp_path)
-    backend = ScriptBackend(plan)
-    assert _run(tmp_path, backend, _keys(), led, clock=clock) == "paused_five_hour"
-    assert _run(tmp_path, backend, _keys(), led, clock=clock) == "paused_five_hour"  # still
-    _owner(led, weekly=12.0, five=20.0, at=clock.t + 1)  # a fresh owner reading supersedes
-    clock.t += 2
-    assert _run(tmp_path, backend, _keys(), led, clock=clock) == "complete"
-    # without a new reading the block expires after the backoff (default 1 h), never forever
-    tmp2 = tmp_path / "backoff"
-    tmp2.mkdir()
-    clock2 = Clock()
-    calls["n"] = 0
-    led2 = _ledger(tmp2)
-    status = _run(tmp2, ScriptBackend(plan), _keys(), led2, clock=clock2, wait=True)
-    assert status == "complete"
-    assert 3600 <= clock2.sleeps[0] <= 3600 + 2 * sc.WAIT_MARGIN_S
 
 
 def test_infra_never_graded_and_unrunnable_after_three(tmp_path: Path) -> None:
@@ -668,51 +640,6 @@ def test_backend_error_is_an_infra_docker_failure(tmp_path: Path) -> None:
 
 
 # --- quota, disk, plugin -------------------------------------------------------------------
-
-
-def test_weekly_60_stops_never_sleeps(tmp_path: Path) -> None:
-    led = _ledger(tmp_path, readings=False)
-    _owner(led, weekly=60.0, five=1.0)
-    clock = Clock()
-    backend = ScriptBackend()
-    status = _run(tmp_path, backend, _keys(), led, clock=clock, wait=True)
-    assert status == "paused_weekly" and sc.EXIT_CODES[status] == 3
-    assert backend.calls == [] and clock.sleeps == []
-
-
-def test_no_quota_reading_fails_safe(tmp_path: Path) -> None:
-    backend = ScriptBackend()
-    status = _run(tmp_path, backend, _keys(), _ledger(tmp_path, readings=False), wait=True)
-    assert status == "paused_weekly" and backend.calls == []
-
-
-def test_window_cap(tmp_path: Path) -> None:
-    policy = qt.QuotaPolicy(max_runs_per_window=3)
-    backend = ScriptBackend()
-    status = _run(tmp_path, backend, _keys(), policy=policy)
-    assert status == "paused_five_hour" and sc.EXIT_CODES[status] == 4
-    assert len(backend.calls) == 3
-    tmp2 = tmp_path / "waiting"
-    tmp2.mkdir()
-    clock = Clock()
-    waiter = ScriptBackend(clock=clock)
-    patient = qt.QuotaPolicy(max_runs_per_window=3, max_reading_age_s=1e9)
-    assert _run(tmp2, waiter, _keys(), clock=clock, policy=patient, wait=True) == "complete"
-    assert len(waiter.calls) == 8 and clock.sleeps
-
-
-def test_five_hour_waits_with_wait(tmp_path: Path) -> None:
-    led = _ledger(tmp_path, readings=False)
-    _owner(led, weekly=10.0, five=90.0)
-    backend = ScriptBackend()
-    assert _run(tmp_path, backend, _keys(), led) == "paused_five_hour"
-    assert backend.calls == []
-    clock = Clock()
-    status = _run(tmp_path, backend, _keys(), led, clock=clock, wait=True)
-    assert status == "complete"
-    assert clock.sleeps[0] >= 2 * H  # until the five-hour reading's reset
-    pauses = [r for r in led.records() if r["kind"] == "pause"]
-    assert {p["reason"] for p in pauses} == {"five_hour"}
 
 
 def test_disk_floor_pauses_without_breaker(tmp_path: Path) -> None:
@@ -822,31 +749,6 @@ def test_second_scheduler_refused_account_wide(tmp_path: Path) -> None:
         with pytest.raises(sc.SchedulerBusy):
             _run(other, ScriptBackend(), _keys(), account=account)
     assert _run(other, ScriptBackend(), _keys(), _ledger(other), account=account) == "complete"
-
-
-def test_quota_is_account_wide_across_ledgers(tmp_path: Path) -> None:
-    """Review I1: a second stage (or campaign, or workspace) in the same window shares the
-    account's run cap and owner readings."""
-    policy = qt.QuotaPolicy(max_runs_per_window=4)
-    account = tmp_path / "account"
-    ws1, ws2 = tmp_path / "s1", tmp_path / "s2"
-    ws1.mkdir()
-    ws2.mkdir()
-    led1 = _ledger(ws1, readings=False)
-    qt.Account(account).record_reading(
-        qt.QuotaReading(T0 - 60, "owner", "weekly", 10.0, T0 + 72 * H), now=T0
-    )
-    qt.Account(account).record_reading(
-        qt.QuotaReading(T0 - 60, "owner", "five_hour", 10.0, T0 + 2 * H), now=T0
-    )
-    first = ScriptBackend()
-    assert _run(ws1, first, _keys(), led1, policy=policy, account=account) == "paused_five_hour"
-    assert len(first.calls) == 4
-    led2 = lg.Ledger(ws2 / "ledger.jsonl", header=led1.header | {"stage": "confirmation"})
-    keys2 = [replace(k, stage="confirmation") for k in _keys()]
-    second = ScriptBackend()
-    assert _run(ws2, second, keys2, led2, policy=policy, account=account) == "paused_five_hour"
-    assert second.calls == []
 
 
 def test_uncalibrated_stream_events_never_stop_the_campaign(tmp_path: Path) -> None:
@@ -1053,7 +955,10 @@ def test_confirmation_runs_carry_the_plan_hash(tmp_path: Path) -> None:
         spec, "powered", PowerPlan(4, 1, 0.9, "powered"), FlipModel(0.1, 0.05, 4, 0.1, 0.2), ()
     )
     recorded = stages.write_plan(led, plan, plugin_version="1.0.0", price_confirmed_on="2026-11-20")
-    assert _run(tmp_path, ScriptBackend(), keys, led, account=acct) == "complete"
+    # 8 confirmation runs exceed the first pace window (cap 4); with --wait the scheduler sleeps
+    # into the next five-hour window (cap 8) and finishes (D7 pace).
+    status = _run(tmp_path, ScriptBackend(), keys, led, account=acct, clock=Clock(), wait=True)
+    assert status == "complete"
     runs = [r for r in led.records() if r["kind"] in ("start", "end")]
     assert len(runs) == 16 and all(r["plan_sha256"] == recorded.sha256 for r in runs)
     assert stages.read_plan(led) == recorded
@@ -1064,9 +969,13 @@ def test_confirmation_runs_carry_the_plan_hash(tmp_path: Path) -> None:
     assert len(published) == 1 + len(TASKS)  # the plan anchor, then one per graded task
     assert published[0]["runs_started"] == 0 and published[-1]["graded_runs"] == 8
     assert anchors.verify_anchors(led, published) == []
+    # a key outside the plan is refused; use a fresh ledger (0 graded) so the pace does not
+    # pre-empt the membership check at block entry
+    led2 = lg.Ledger(tmp_path / "ledger2.jsonl", header=base.header | {"stage": "confirmation"})
+    stages.write_plan(led2, plan, plugin_version="1.0.0", price_confirmed_on="2026-11-20")
     outside = [replace(keys[0], arm="c")]
     with pytest.raises(stages.PlanError, match="not in the recorded"):
-        _run(tmp_path, ScriptBackend(), outside, led, account=acct)
+        _run(tmp_path, ScriptBackend(), outside, led2, account=acct)
     # screening records carry no plan hash
     assert all("plan_sha256" not in r for r in base.records())
 
@@ -1094,3 +1003,30 @@ def test_p8_e4_end_record_snapshot(tmp_path: Path) -> None:
     snapshot = Path(__file__).parent / "fixtures" / "e4_snapshot.json"
     expected = json.loads(snapshot.read_text(encoding="utf-8"))["end-record"]
     assert e4_end_record(tmp_path) == expected
+
+
+# --- D7 confirmation pace gate (Task 3) ------------------------------------------------------
+
+
+def test_pace_cap_before_first_start_is_four() -> None:
+    assert sc.pace_cap(now=1000.0, t0=None) == 4
+
+
+def test_pace_cap_grows_by_four_each_five_hours() -> None:
+    t0 = 1000.0
+    assert sc.pace_cap(t0, t0) == 4
+    assert sc.pace_cap(t0 + sc.FIVE_HOURS_S - 1, t0) == 4
+    assert sc.pace_cap(t0 + sc.FIVE_HOURS_S, t0) == 8  # boundary -> next window
+    assert sc.pace_cap(t0 + 2 * sc.FIVE_HOURS_S, t0) == 12
+
+
+def test_pace_cap_clamps_future_t0() -> None:
+    assert sc.pace_cap(now=1000.0, t0=5000.0) == 4
+
+
+def test_pace_allows_blocks_a_full_window() -> None:
+    # cap is 4 at the first window; equality fits (spec line 794), a 5th run does not
+    assert sc.pace_allows(4, 1, now=1000.0, t0=1000.0) is False  # 5 > 4 -> blocked
+    assert sc.pace_allows(3, 1, now=1000.0, t0=1000.0) is True  # 4 <= 4 -> fits
+    assert sc.pace_allows(4, 0, now=1000.0, t0=1000.0) is True  # nothing new to run
+    assert sc.pace_allows(8, 1, now=1000.0 + sc.FIVE_HOURS_S, t0=1000.0) is False  # window 1 cap 8
