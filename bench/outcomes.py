@@ -9,6 +9,9 @@ and reason."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any
+
 from bench.classify import RunStatus
 from bench.proxy import ProxyReport
 
@@ -62,3 +65,55 @@ def apply_d6(
     if s0 == ("infra_fail", "proxy"):
         return s0, "wrapper"
     return s0, None
+
+
+@dataclass(frozen=True)
+class D6End:
+    """The D6 fields an `end` record carries for a proxy run: the final status, the `run_cost`
+    (USD float) with its `cost_source`, and the `proxy` object (spec D6, end of section)."""
+
+    status: RunStatus
+    run_cost: float | None
+    cost_source: str  # "client" or "proxy"
+    proxy: dict[str, Any]
+
+
+def d6_outcome(
+    s0: RunStatus,
+    report: ProxyReport,
+    *,
+    client_cost: float | None,
+    leaked: bool,
+    backstop: bool,
+    unsafe: bool,
+    bad_bookkeeping: bool,
+) -> D6End:
+    """Assemble the D6 `end`-record fields for a proxy run: the `apply_d6` status/reason, the
+    `proxy` object, and `run_cost`/`cost_source`. `client_cost` is the caller's `run_cost(m)` (a USD
+    float or None). `run_cost` is `client_cost`, except a row-5 (`agent_fail/budget`) run whose
+    `client_cost` is null falls back to the known proxy charges in USD (`report.known / 1e6`)."""
+    status, reason = apply_d6(
+        s0, report, leaked=leaked, backstop=backstop, unsafe=unsafe, bad_bookkeeping=bad_bookkeeping
+    )
+    if status == ("agent_fail", "budget") and client_cost is None:
+        run_cost: float | None = report.known / 1_000_000
+        cost_source = "proxy"
+    else:
+        run_cost = client_cost
+        cost_source = "client"
+    proxy = {
+        "requests": report.requests,
+        "probes": report.probes,
+        "refusals": dict(report.refusals),
+        "models": sorted(report.models),
+        "betas": sorted(report.betas),
+        "client_cost": client_cost,
+        "known": report.known,
+        "estimated": report.estimated,
+        "cap_hit": report.cap_hit,
+        "cut_off": report.cut_off,
+        "stops": list(report.stops),
+        "internal": "internal" in report.stops,
+        "proxy_reason": reason,
+    }
+    return D6End(status=status, run_cost=run_cost, cost_source=cost_source, proxy=proxy)
