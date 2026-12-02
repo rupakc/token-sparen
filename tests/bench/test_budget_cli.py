@@ -370,10 +370,16 @@ def _open_or_create(account: Path) -> Budget:
 
 
 def _seed_stopped_run(
-    account: Path, ws: cli.Workspace, *, campaign: str = "m5", reason: str = "key_leak"
+    account: Path,
+    ws: cli.Workspace,
+    *,
+    campaign: str = "m5",
+    reason: str = "key_leak",
+    close: bool = True,
 ) -> tuple[str, str]:
-    """Seed host -> init -> authorise -> stage_fixed -> run_open -> stop -> run_close through the
-    engine, plus ``W/budget.json``; return (budget_id, stop_id)."""
+    """Seed host -> init -> authorise -> stage_fixed -> run_open -> stop (-> run_close) through
+    the engine, plus ``W/budget.json``; return (budget_id, stop_id). ``close=False`` leaves the
+    run open."""
     workspace = os.path.realpath(ws.root)
     ws_sha = _sha(workspace)
     policy_sha, price_sha = _sha("policy"), _sha("prices")
@@ -446,7 +452,8 @@ def _seed_stopped_run(
             "fingerprint": fp,
         }
     )
-    b.write(lambda s: {"kind": "run_close", "budget_id": bid, "run_id": run_id})
+    if close:
+        b.write(lambda s: {"kind": "run_close", "budget_id": bid, "run_id": run_id})
     state = b.view()
     cli._write_json(
         ws.root / "budget.json",
@@ -520,3 +527,58 @@ def test_end_campaign_refused_while_the_account_lock_is_held(tmp_path: Path, hom
     with bd.account_lock(account):
         assert _end_campaign(ws) == 2
     assert not any(r["kind"] == "campaign_end" for r in _records(account))
+
+
+# --- Task 6: budget clear-stop ------------------------------------------------------------------
+
+
+def _clear_stop(
+    ws: cli.Workspace, stop_id: str, campaign: str = "m5", reason: str = "fixed"
+) -> int:
+    return cli.main(
+        [
+            "budget",
+            "clear-stop",
+            "--out",
+            str(ws.root),
+            "--campaign",
+            campaign,
+            "--stop",
+            stop_id,
+            "--reason",
+            reason,
+        ]
+    )
+
+
+def test_clear_stop_clears_an_uncleared_stop_but_keeps_the_key_retired(
+    tmp_path: Path, home: Path
+) -> None:
+    account = _account(home)
+    ws = _ws(tmp_path)
+    _bid, stop_id = _seed_stopped_run(account, ws, reason="key_leak")
+    assert ("f" * 16) in Budget(account).view().retired
+    assert _clear_stop(ws, stop_id) == 0
+    cleared = [r for r in _records(account) if r["kind"] == "clear_stop"]
+    assert len(cleared) == 1 and cleared[0]["stop_id"] == stop_id
+    state = Budget(account).view()
+    assert stop_id not in next(iter(state.campaigns.values())).uncleared
+    assert ("f" * 16) in state.retired  # retiring a key_leak key is permanent
+
+
+def test_clear_stop_refuses_unknown_or_already_cleared(tmp_path: Path, home: Path) -> None:
+    account = _account(home)
+    ws = _ws(tmp_path)
+    _bid, stop_id = _seed_stopped_run(account, ws, reason="key_leak")
+    assert _clear_stop(ws, new_id()) == 2  # unknown stop id
+    assert _clear_stop(ws, stop_id) == 0
+    assert _clear_stop(ws, stop_id) == 2  # already cleared
+
+
+def test_clear_stop_refused_while_a_run_is_open(tmp_path: Path, home: Path) -> None:
+    account = _account(home)
+    ws = _ws(tmp_path)
+    _bid, stop_id = _seed_stopped_run(account, ws, reason="internal", close=False)
+    assert Budget(account).view().open_run is not None
+    assert _clear_stop(ws, stop_id) == 2
+    assert not any(r["kind"] == "clear_stop" for r in _records(account))

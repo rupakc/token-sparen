@@ -389,4 +389,23 @@ def cmd_budget_end_campaign(args: argparse.Namespace) -> int:
 
 
 def cmd_budget_clear_stop(args: argparse.Namespace) -> int:
-    raise NotImplementedError
+    account = _require_real_state(os.environ)
+    ws = cli.open_workspace(args)  # no account lock (spec l.171-173 names only end-campaign et al.)
+    campaign, stop_id, reason = args.campaign, args.stop, args.reason
+    if _budget_state(ws, account) != "ready":
+        raise CliError("budget clear-stop needs a ready campaign with no open run")
+
+    def build(state: State) -> dict[str, Any]:
+        return {
+            "kind": "clear_stop",
+            "budget_id": _budget_id(state, campaign),
+            "stop_id": stop_id,
+            "text": reason,
+        }
+
+    try:
+        Budget(account).write(build)
+    except JournalError as exc:
+        raise CliError(f"budget clear-stop refused: {exc}") from exc
+    print(f"budget clear-stop: cleared stop {stop_id[:12]} ({reason})")
+    return 0
