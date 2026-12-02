@@ -1,0 +1,124 @@
+"""D6 status mapping `apply_d6` (E4 proxy outcomes, Task 2)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from bench import outcomes as oc
+from bench.classify import RunStatus
+from bench.proxy import ProxyReport
+
+OK: RunStatus = ("ok", "success")
+AUTH: RunStatus = ("infra_fail", "auth")
+RATE: RunStatus = ("infra_fail", "rate")
+API: RunStatus = ("infra_fail", "api")
+UNKNOWN: RunStatus = ("infra_fail", "unknown")
+LOAD: RunStatus = ("infra_fail", "load")
+LEAK: RunStatus = ("infra_fail", "leak")
+TIMEOUT: RunStatus = ("agent_fail", "timeout")
+WRAPPER: RunStatus = ("infra_fail", "proxy")
+
+
+def _report(**kw: Any) -> ProxyReport:
+    base: dict[str, Any] = {
+        "run_id": "r",
+        "known": 0,
+        "estimated": 0,
+        "cap_hit": False,
+        "cut_off": None,
+        "stops": (),
+        "requests": 1,
+        "successes": 1,
+        "last_failure": None,
+        "refusals": {},
+        "probes": 0,
+        "charges": {},
+        "betas": frozenset(),
+        "betas_overflow": False,
+        "observed": None,
+    }
+    base.update(kw)
+    return ProxyReport(**base)
+
+
+def _d6(s0: RunStatus, report: ProxyReport, **flags: bool) -> tuple[RunStatus, str | None]:
+    base = {"leaked": False, "backstop": False, "unsafe": False, "bad_bookkeeping": False}
+    base.update(flags)
+    return oc.apply_d6(s0, report, **base)  # type: ignore[arg-type]
+
+
+# row 1: a leak / backstop / unsafe / bad bookkeeping keeps S0 (and wins over internal)
+def test_row1_keeps_s0_for_each_flag() -> None:
+    for flag in ("leaked", "backstop", "unsafe", "bad_bookkeeping"):
+        assert _d6(LEAK, _report(), **{flag: True}) == (LEAK, None)
+
+
+def test_row1_wins_over_internal() -> None:
+    assert _d6(LEAK, _report(stops=("internal",)), leaked=True) == (LEAK, None)
+
+
+# row 2: an internal proxy error -> infra_fail/proxy "internal", wins over billing/cap
+def test_row2_internal() -> None:
+    assert _d6(OK, _report(stops=("internal",))) == (("infra_fail", "proxy"), "internal")
+
+
+def test_row2_internal_wins_over_cutoff_and_cap() -> None:
+    r = _report(stops=("internal",), cut_off="provider", cap_hit=True)
+    assert _d6(OK, r) == (("infra_fail", "proxy"), "internal")
+
+
+# row 3: a cut_off, or a provider spending stop without cap_hit when S0 is not graded
+def test_row3_cutoff_each_reason() -> None:
+    for reason in ("provider", "overcharge", "scope"):
+        assert _d6(OK, _report(cut_off=reason)) == (("infra_fail", "billing"), reason)
+
+
+def test_row3_provider_spending_stop_without_cap_when_not_graded() -> None:
+    r = _report(stops=("provider",), cap_hit=False)
+    assert _d6(UNKNOWN, r) == (("infra_fail", "billing"), "provider")
+
+
+def test_row3_provider_stop_ignored_when_s0_graded() -> None:
+    # S0 graded + a provider stop but no cut_off and no cap_hit -> not billing (row 8 keeps S0)
+    assert _d6(OK, _report(stops=("provider",))) == (OK, None)
+
+
+# rows 4 and 5: a cap hit
+def test_row4_cap_hit_with_load_is_load() -> None:
+    assert _d6(LOAD, _report(cap_hit=True)) == (LOAD, None)
+
+
+def test_row5_cap_hit_is_budget_even_after_timeout() -> None:
+    assert _d6(TIMEOUT, _report(cap_hit=True)) == (("agent_fail", "budget"), None)
+    assert _d6(OK, _report(cap_hit=True)) == (("agent_fail", "budget"), None)
+
+
+# row 6: corroboration of auth/rate/api, and the unknown+local-refusal case
+def test_row6_uncorroborated_when_last_failure_does_not_match() -> None:
+    assert _d6(AUTH, _report(last_failure="api")) == (("infra_fail", "proxy"), "uncorroborated")
+    assert _d6(RATE, _report(last_failure=None)) == (("infra_fail", "proxy"), "uncorroborated")
+
+
+def test_row6_refused_when_last_failure_is_a_local_refusal() -> None:
+    assert _d6(API, _report(last_failure="refused")) == (("infra_fail", "proxy"), "refused")
+    assert _d6(UNKNOWN, _report(last_failure="refused")) == (("infra_fail", "proxy"), "refused")
+
+
+def test_row6_matching_upstream_failure_keeps_s0() -> None:
+    # auth corroborated by an upstream auth failure -> not row 6; falls through to row 8
+    assert _d6(AUTH, _report(last_failure="auth")) == (AUTH, None)
+
+
+# row 7: a graded run that never got a 2xx
+def test_row7_no_route() -> None:
+    assert _d6(OK, _report(successes=0)) == (("infra_fail", "proxy"), "no_route")
+    assert _d6(TIMEOUT, _report(successes=0)) == (("infra_fail", "proxy"), "no_route")
+
+
+# row 8: otherwise S0; a wrapper arm's infra_fail/proxy gets reason "wrapper"
+def test_row8_graded_run_untouched() -> None:
+    assert _d6(OK, _report(successes=1)) == (OK, None)
+
+
+def test_row8_wrapper_reason() -> None:
+    assert _d6(WRAPPER, _report(successes=1)) == (WRAPPER, "wrapper")
