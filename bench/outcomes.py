@@ -26,8 +26,13 @@ def apply_d6(
     backstop: bool,
     unsafe: bool,
     bad_bookkeeping: bool,
+    live: bool,
 ) -> tuple[RunStatus, str | None]:
-    """The D6 status and ``proxy_reason`` for a proxy run. First matching row wins."""
+    """The D6 status and ``proxy_reason`` for a proxy run. First matching row wins. ``live`` is the
+    run's liveness (``collect_outcome``'s ``is_live``): row 4 needs it because a not-live capped run
+    whose final result also carries an auth/rate/api error is classified auth/rate/api by
+    ``classify`` (which runs before its not-live check), masking the not-live — so row 4 cannot rely
+    on ``S0 == load`` alone (spec D6 rows 4/5; the budget grade requires a live arm, line 706)."""
     graded = s0[0] in ("ok", "agent_fail")
 
     # row 1 — a leak hit, a backstop kill, unsafe outputs or failed bookkeeping keep S0 as today
@@ -46,9 +51,10 @@ def apply_d6(
 
     # rows 4 and 5 — a cap hit
     if report.cap_hit:
-        if s0 == ("infra_fail", "load"):  # classify collapses load problems / not live to load
+        # row 4: load problems (S0 == load) or an arm that is not live -> not graded
+        if s0 == ("infra_fail", "load") or not live:
             return ("infra_fail", "load"), None
-        return ("agent_fail", "budget"), None
+        return ("agent_fail", "budget"), None  # row 5: graded, even after an OOM or timeout
 
     # row 6 — corroboration of auth/rate/api, and the unknown + local-refusal case
     if s0[0] == "infra_fail" and s0[1] in _CORROBORATED and report.last_failure != s0[1]:
@@ -87,13 +93,20 @@ def d6_outcome(
     backstop: bool,
     unsafe: bool,
     bad_bookkeeping: bool,
+    live: bool,
 ) -> D6End:
     """Assemble the D6 `end`-record fields for a proxy run: the `apply_d6` status/reason, the
     `proxy` object, and `run_cost`/`cost_source`. `client_cost` is the caller's `run_cost(m)` (a USD
     float or None). `run_cost` is `client_cost`, except a row-5 (`agent_fail/budget`) run whose
     `client_cost` is null falls back to the known proxy charges in USD (`report.known / 1e6`)."""
     status, reason = apply_d6(
-        s0, report, leaked=leaked, backstop=backstop, unsafe=unsafe, bad_bookkeeping=bad_bookkeeping
+        s0,
+        report,
+        leaked=leaked,
+        backstop=backstop,
+        unsafe=unsafe,
+        bad_bookkeeping=bad_bookkeeping,
+        live=live,
     )
     if status == ("agent_fail", "budget") and client_cost is None:
         run_cost: float | None = report.known / 1_000_000

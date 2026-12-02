@@ -42,7 +42,13 @@ def _report(**kw: Any) -> ProxyReport:
 
 
 def _d6(s0: RunStatus, report: ProxyReport, **flags: bool) -> tuple[RunStatus, str | None]:
-    base = {"leaked": False, "backstop": False, "unsafe": False, "bad_bookkeeping": False}
+    base = {
+        "leaked": False,
+        "backstop": False,
+        "unsafe": False,
+        "bad_bookkeeping": False,
+        "live": True,
+    }
     base.update(flags)
     return oc.apply_d6(s0, report, **base)  # type: ignore[arg-type]
 
@@ -93,6 +99,15 @@ def test_row5_cap_hit_is_budget_even_after_timeout() -> None:
     assert _d6(OK, _report(cap_hit=True)) == (("agent_fail", "budget"), None)
 
 
+def test_row4_cap_hit_not_live_is_load_even_when_s0_masks_it() -> None:
+    # a not-live capped run whose final result also carried a 401/429 is classified auth/rate by
+    # classify (which runs before its not-live check), masking the not-live; row 4 must still fire
+    assert _d6(AUTH, _report(cap_hit=True), live=False) == (LOAD, None)
+    assert _d6(OK, _report(cap_hit=True), live=False) == (LOAD, None)
+    # a live capped run is still graded budget
+    assert _d6(OK, _report(cap_hit=True), live=True) == (("agent_fail", "budget"), None)
+
+
 # row 6: corroboration of auth/rate/api, and the unknown+local-refusal case
 def test_row6_uncorroborated_when_last_failure_does_not_match() -> None:
     assert _d6(AUTH, _report(last_failure="api")) == (("infra_fail", "proxy"), "uncorroborated")
@@ -130,7 +145,13 @@ def test_row8_wrapper_reason() -> None:
 def _outcome(
     s0: RunStatus, report: ProxyReport, *, client_cost: float | None = 0.05, **flags: bool
 ) -> oc.D6End:
-    base = {"leaked": False, "backstop": False, "unsafe": False, "bad_bookkeeping": False}
+    base = {
+        "leaked": False,
+        "backstop": False,
+        "unsafe": False,
+        "bad_bookkeeping": False,
+        "live": True,
+    }
     base.update(flags)
     return oc.d6_outcome(s0, report, client_cost=client_cost, **base)  # type: ignore[arg-type]
 
@@ -173,3 +194,58 @@ def test_d6_outcome_internal_flag_set_even_under_row1() -> None:
     # a leaked run keeps S0 (row 1) but the internal flag still records the internal error
     end = _outcome(LEAK, _report(stops=("internal", "key_leak")), leaked=True, client_cost=0.01)
     assert end.status == LEAK and end.proxy["internal"] is True
+
+
+# --- integration: the five scenario types through the full d6_outcome pipeline -------------
+
+
+def test_d6_outcome_scenarios_end_to_end() -> None:
+    cases = [
+        ("graded", OK, _report(successes=1), 0.05, OK, "client", None, False),
+        (
+            "capped",
+            OK,
+            _report(cap_hit=True, known=3_000_000),
+            None,
+            ("agent_fail", "budget"),
+            "proxy",
+            None,
+            False,
+        ),
+        (
+            "internal",
+            OK,
+            _report(stops=("internal",)),
+            0.02,
+            ("infra_fail", "proxy"),
+            "client",
+            "internal",
+            True,
+        ),
+        (
+            "cut_off",
+            OK,
+            _report(cut_off="overcharge"),
+            0.02,
+            ("infra_fail", "billing"),
+            "client",
+            "overcharge",
+            False,
+        ),
+        (
+            "refused",
+            API,
+            _report(last_failure="refused"),
+            0.02,
+            ("infra_fail", "proxy"),
+            "client",
+            "refused",
+            False,
+        ),
+    ]
+    for name, s0, report, cc, status, source, reason, internal in cases:
+        end = _outcome(s0, report, client_cost=cc)
+        assert end.status == status, name
+        assert end.cost_source == source, name
+        assert end.proxy["proxy_reason"] == reason, name
+        assert end.proxy["internal"] is internal, name
