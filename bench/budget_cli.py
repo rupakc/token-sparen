@@ -95,7 +95,12 @@ def _policy_sha256(stage: str) -> str:
     try:
         return pp.load_policy(_policy_path(), stage).sha256
     except pp.PolicyError as exc:
-        raise CliError(f"the scope's stage {stage!r} is not in the policy: {exc}") from exc
+        if "no such stage" in str(exc):  # the section is absent (spec l.383)
+            raise CliError(
+                f"the scope's stage {stage!r} is not in the policy yet; authorise it only once "
+                "its stage section is added"
+            ) from exc
+        raise CliError(f"the policy for stage {stage!r} is invalid: {exc}") from exc
 
 
 # --- state detection ----------------------------------------------------------------------------
@@ -126,6 +131,8 @@ def _budget_state(ws: cli.Workspace, account: Path) -> BudgetState:
         return "new" if binding is None else "broken"
     except (JournalLost, JournalInvalid):  # a lost or malformed journal
         return "broken"
+    except JournalError as exc:  # JournalBusy / JournalFailed: a real error, not a state
+        raise CliError(f"the budget journal could not be read ({exc})") from exc
     campaign = _campaign_for_workspace(state, ws)
     if binding is None:
         # a valid journal with no init for this workspace is new; an init record without a
@@ -169,6 +176,8 @@ def _micro_usd(arg: str, what: str) -> int:
         value = Decimal(arg)
     except InvalidOperation:
         raise CliError(f"{what} must be a decimal amount of USD, got {arg!r}") from None
+    if not value.is_finite():  # Decimal("nan")/("inf") construct but are not amounts
+        raise CliError(f"{what} must be a finite amount of USD, got {arg!r}")
     if value <= 0:
         raise CliError(f"{what} must be above 0")
     return int((value * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
@@ -241,6 +250,7 @@ def _open_journal(account: Path) -> Budget:
 def cmd_budget_init(args: argparse.Namespace) -> int:
     account = _require_real_state(os.environ)
     ws = cli.open_workspace(args)
+    cli._require_harness(ws)  # the pinned harness clone, like the other real commands (spec l.369)
     campaign = args.campaign
     ws.bind_campaign(campaign)  # id format + refuse a different already-bound campaign
     workspace = os.path.realpath(ws.root)
@@ -261,11 +271,21 @@ def cmd_budget_init(args: argparse.Namespace) -> int:
     try:
         wrote = b.write(build)
         state = b.view()
+    except JournalFailed as exc:  # the record WAS appended; apply could not follow (spec l.511)
+        raise CliError(
+            f"budget init: the result is unknown; run `budget status` to see it ({exc})"
+        ) from exc
     except JournalError as exc:
         raise CliError(f"budget init refused: {exc}") from exc
     campaign_rec = _campaign_for_workspace(state, ws)
     assert campaign_rec is not None
-    binding = {"host_id": state.host_id, "budget_id": campaign_rec.budget_id, "campaign": campaign}
+    # the binding comes from the matched journal record, never the raw argument (a re-run must
+    # not restore a wrong binding)
+    binding = {
+        "host_id": state.host_id,
+        "budget_id": campaign_rec.budget_id,
+        "campaign": campaign_rec.campaign,
+    }
     path = ws.root / "budget.json"
     existing = _read_budget_json(ws)
     if wrote is not None:  # a fresh init always writes the binding
@@ -279,7 +299,15 @@ def cmd_budget_init(args: argparse.Namespace) -> int:
         raise CliError(
             "this workspace's budget.json disagrees with the journal; run `budget recover`"
         )
-    print(f"budget init: campaign {campaign} is ready ({campaign_rec.budget_id[:12]})")
+    final = _budget_state(ws, account)
+    if final == "ready":
+        bid = campaign_rec.budget_id[:12]
+        print(f"budget init: campaign {campaign_rec.campaign} is ready ({bid})")
+    else:  # a no-op that leaves the state incomplete (e.g. a binding lost after authorise)
+        print(
+            f"budget init: campaign {campaign_rec.campaign} exists but its binding is incomplete "
+            f"({final}); run `budget recover`"
+        )
     return 0
 
 
@@ -302,6 +330,7 @@ def _check_price_date(date_str: str) -> None:
 def cmd_budget_authorise(args: argparse.Namespace) -> int:
     account = _require_real_state(os.environ)
     ws = cli.open_workspace(args)
+    cli._require_harness(ws)  # the pinned harness clone, like the other real commands (spec l.369)
     campaign, scope = args.campaign, args.scope
     if not (args.attest_global_inference and args.attest_no_priority_tier):
         raise CliError("--attest-global-inference and --attest-no-priority-tier are both required")
@@ -379,6 +408,8 @@ def cmd_budget_status(args: argparse.Namespace) -> int:
     except (JournalLost, JournalInvalid) as exc:
         print(f"budget status: warning, the budget journal cannot be read ({exc})")
         return 0
+    except JournalError as exc:  # JournalBusy / JournalFailed: a real error, no traceback
+        raise CliError(f"the budget journal could not be read ({exc})") from exc
     if _budget_state(ws, account) == "broken":
         print("budget status: warning, this workspace's budget state is broken")
     for line in _status_lines(state):
@@ -389,6 +420,7 @@ def cmd_budget_status(args: argparse.Namespace) -> int:
 def cmd_budget_end_campaign(args: argparse.Namespace) -> int:
     account = _require_real_state(os.environ)
     ws = cli.open_workspace(args)
+    cli._require_harness(ws)  # the pinned harness clone, like the other real commands (spec l.369)
     campaign, reason = args.campaign, args.reason
 
     def build(state: State) -> dict[str, Any]:
@@ -414,6 +446,7 @@ def cmd_budget_end_campaign(args: argparse.Namespace) -> int:
 def cmd_budget_clear_stop(args: argparse.Namespace) -> int:
     account = _require_real_state(os.environ)
     ws = cli.open_workspace(args)  # no account lock (spec l.171-173 names only end-campaign et al.)
+    cli._require_harness(ws)  # the pinned harness clone, like the other real commands (spec l.369)
     campaign, stop_id, reason = args.campaign, args.stop, args.reason
     if _budget_state(ws, account) != "ready":
         raise CliError("budget clear-stop needs a ready campaign with no open run")

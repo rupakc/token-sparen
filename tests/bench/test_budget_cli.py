@@ -14,7 +14,7 @@ import pytest
 
 from bench import budget as bd
 from bench import budget_cli, cli
-from bench.budget import Budget, new_id
+from bench.budget import Budget, State, new_id
 from bench.credentials import CliError
 
 ACCOUNT_ENV = bd.ACCOUNT_ENV
@@ -34,6 +34,13 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.setenv("HOME", str(h))
     monkeypatch.delenv(ACCOUNT_ENV, raising=False)
     yield h
+
+
+@pytest.fixture(autouse=True)
+def _stub_harness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mutating budget verbs require the pinned harness clone (spec l.369); stub that check
+    for every test (a real clone is heavy). A dedicated test re-patches it to verify the wiring."""
+    monkeypatch.setattr(cli, "_require_harness", lambda ws: None)
 
 
 def _account(home: Path) -> Path:
@@ -641,3 +648,97 @@ def test_control_verbs_refuse_a_campaign_not_bound_to_this_workspace(
     )
     # the correct workspace/campaign pairing still authorises
     assert _authorise(ws1.root, campaign="m5") == 0
+
+
+# --- code-review fixes ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "notanumber"])
+def test_micro_usd_rejects_non_finite_and_garbage(bad: str) -> None:
+    with pytest.raises(CliError):
+        budget_cli._micro_usd(bad, "--usd")  # never a raw InvalidOperation/OverflowError
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf"])
+@pytest.mark.parametrize("flag", ["usd", "run-cap-usd", "provider-limit-usd"])
+def test_authorise_refuses_non_finite_amounts(
+    tmp_path: Path, home: Path, policy: Path, flag: str, bad: str
+) -> None:
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    assert _authorise(ws, **{flag: bad}) == 2  # a CliError, never a raw traceback
+
+
+def test_view_journal_busy_is_mapped_not_a_traceback(
+    tmp_path: Path, home: Path, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+
+    def busy(self: Budget) -> State:
+        raise bd.budget_log.JournalBusy("another process holds the lock")
+
+    monkeypatch.setattr(budget_cli.Budget, "view", busy)
+    assert _authorise(ws) == 2  # authorise maps JournalBusy from _budget_state to a CliError
+    assert cli.main(["budget", "status", "--out", str(ws)]) == 2  # status too, no traceback
+
+
+def test_init_after_authorise_does_not_claim_ready(
+    tmp_path: Path, home: Path, policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    assert _authorise(ws) == 0
+    binding = Path(os.path.realpath(ws)) / "budget.json"
+    binding.unlink()
+    capsys.readouterr()
+    assert _init(ws) == 0  # a no-op that leaves the state broken
+    out = capsys.readouterr().out
+    assert "is ready" not in out and not binding.is_file()
+
+
+def test_init_journal_failed_reports_unknown(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws = _wsdir(tmp_path)
+
+    def failed(self: Budget, build: Any) -> None:
+        raise bd.budget_log.JournalFailed("the state could not follow a written record")
+
+    monkeypatch.setattr(budget_cli.Budget, "write", failed)
+    assert _init(ws) == 2
+    err = capsys.readouterr().err
+    assert "unknown" in err and "budget status" in err  # not a clean "refused"
+
+
+def test_policy_sha256_distinguishes_malformed_from_absent(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # a screening section that is present but malformed (missing the required keys)
+    sonnet = "claude-sonnet-5-5"
+    doc: dict[str, Any] = {
+        "models": {sonnet: {"ctx": 1_000_000, "max_output": 128_000}},
+        "screening": {"model": sonnet},  # missing fields/aliases/locations/...
+    }
+    path = tmp_path / "policy.toml"
+    path.write_text("".join(f"{json.dumps(k)} = {_toml(v)}\n" for k, v in doc.items()), "utf-8")
+    monkeypatch.setattr(budget_cli, "_policy_path", lambda: path)
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    assert _authorise(ws, scope="screening") == 2
+    assert "not in the policy" not in capsys.readouterr().err  # it is present, just malformed
+
+
+def test_mutating_verbs_require_the_pinned_harness(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = _account(home)
+
+    def boom(ws: cli.Workspace) -> None:
+        raise CliError("no pinned harness: run `python -m bench prepare harness` first")
+
+    monkeypatch.setattr(cli, "_require_harness", boom)  # overrides the autouse stub
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 2  # the mutating verb is gated on the harness
+    assert _records(account) == []  # nothing written, no journal created
+    assert cli.main(["budget", "status", "--out", str(ws)]) == 0  # status is NOT gated
