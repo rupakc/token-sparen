@@ -481,22 +481,28 @@ class _Campaign:
     def _pace_gate(self, iid: str) -> None:
         """Confirmation only (D7 lines 800-808): before a block's new runs start, hold until the
         graded runs so far plus this block's unfinished runs fit the pace. Screening has no pace.
-        With ``--wait`` sleep to the next five-hour window; otherwise stop with `paused_pace`."""
+        With ``--wait`` sleep to the next five-hour window; otherwise stop with `paused_pace`.
+        A confirmation block has at most 4 runs (spec line 791, enforced in `cli.py` at plan time),
+        so the first block (`t0` not yet set) always fits; once it runs, all of it runs including
+        one-sided retries (line 812) — only a block's *entry* is paced."""
         if self.stage != "confirmation":
             return
         while True:
             records = self.ledger.records()
             starts = [float(r["at"]) for r in records if r.get("kind") == "start"]
-            t0 = min(starts) if starts else None
+            if not starts:
+                return  # no run has started: the first block runs and establishes t0 (D7)
+            t0 = min(starts)
             graded_so_far = sum(
                 1 for r in records if r.get("kind") == "end" and r.get("status") in GRADED
             )
-            unfinished = sum(1 for k in self.blocks[iid] if self.ledger.final(k) is None)
+            # unfinished = keys that still need to run (final/unrunnable are done, like `pending`)
+            unfinished = sum(1 for k in self.blocks[iid] if not self.resolved(k))
             now = self.clock()
             if pace_allows(graded_so_far, unfinished, now, t0):
                 return
             self._pause("pace", graded=graded_so_far, unfinished=unfinished, cap=pace_cap(now, t0))
-            if not self.wait or t0 is None:
+            if not self.wait:
                 raise _Stop("paused_pace")
             window = math.floor((now - t0) / FIVE_HOURS_S) + 1
             self.sleep(max(0.0, t0 + window * FIVE_HOURS_S - now) + WAIT_MARGIN_S)
