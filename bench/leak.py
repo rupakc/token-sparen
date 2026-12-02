@@ -259,6 +259,20 @@ def scan_for_key(paths: Sequence[Path], key: str) -> FullScan:
     return FullScan(hits=sorted(hits), key_hit=key_hit, unscanned=bool(unscanned))
 
 
+def leak_stop(scan: FullScan, fingerprint: str) -> tuple[str | None, str | None]:
+    """Map a `FullScan` to the (stop reason, fingerprint) the teardown/recovery writes (D2/D6):
+    the key's own forms retire the key (``key_leak``); an unreadable path retires too
+    (``unscanned``); any other hit is ``other_leak`` and carries **no** fingerprint (no retire);
+    a clean scan is ``(None, None)``."""
+    if scan.key_hit:
+        return "key_leak", fingerprint
+    if scan.unscanned:
+        return "unscanned", fingerprint
+    if scan.hits:
+        return "other_leak", None
+    return None, None
+
+
 def key_hits(paths: Sequence[Path], key: str) -> list[Path]:
     """Paths whose name or content holds one of the key's OWN forms (no oat, no unreadable).
     Only these retire the key (D2/D6)."""

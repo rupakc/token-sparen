@@ -67,7 +67,7 @@ from bench.isolation import isolated_env, make_isolated_dirs
 from bench.leak import (
     API_KEY_ENV,
     TOKEN_ENV,
-    FullScan,
+    leak_stop,
     quarantine,
     scan_for_key,
     scan_for_token,
@@ -513,19 +513,6 @@ def collect_outcome(
         patch = patch_data.decode("utf-8", "surrogateescape")
     graded = status[0] in ("ok", "agent_fail")
     return RunOutcome(status, m, patch, state_dir if graded else None, wall_s, notes, proxy, stops)
-
-
-def _leak_stop(scan: FullScan, fingerprint: str) -> tuple[str | None, str | None]:
-    """Map a teardown/recovery `FullScan` to a stop reason and the fingerprint it carries (spec
-    D2/D6): the key's own forms retire the key (``key_leak``); an unreadable path retires too
-    (``unscanned``); any other hit is ``other_leak`` and carries **no** fingerprint (no retire)."""
-    if scan.key_hit:
-        return "key_leak", fingerprint
-    if scan.unscanned:
-        return "unscanned", fingerprint
-    if scan.hits:
-        return "other_leak", None
-    return None, None
 
 
 # --- fake ----------------------------------------------------------------------------------
@@ -1053,7 +1040,7 @@ class DockerBackend:
             self._docker("rm", "-f", name)
             raise HandOver() from None
         scan = scan_for_key([req.run_dir], session.secret)  # the REAL key, in memory only
-        reason, fingerprint = _leak_stop(scan, session.fingerprint)
+        reason, fingerprint = leak_stop(scan, session.fingerprint)
         stops = tuple(StopReason(r) for r in report.stops)
         if reason is not None:
             try:
