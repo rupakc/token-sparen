@@ -99,6 +99,8 @@ def test_proxy_backend_crash_is_recovered(
     factory, budget, _ = tb._proxy_factory(tmp_path)
     backend = tb._proxy_backend(tmp_path, docker, factory)
 
+    real_close = bk.close_run
+
     def boom(*a: Any, **k: Any) -> None:
         raise bk.JournalError("the journal went down at run_close")
 
@@ -108,7 +110,8 @@ def test_proxy_backend_crash_is_recovered(
     run_id = next(iter(budget.view().runs))
     assert not budget.view().runs[run_id].closed  # left open for recovery
 
-    monkeypatch.undo()  # the journal is back; recovery finishes the run with the key in hand
+    # the journal is back; restore ONLY close_run (keep the ok_host platform patch) and recover
+    monkeypatch.setattr(bk, "close_run", real_close)
     rc.recover_open_run(budget, run_id, key=tb.PROXY_KEY, workspace=tmp_path, runner=docker)
     assert budget.view().runs[run_id].closed
     assert budget.view().retired == frozenset()  # a clean run: nothing retired
@@ -121,6 +124,8 @@ def test_recover_bad_input_after_a_crash_changes_nothing(
     factory, budget, _ = tb._proxy_factory(tmp_path)
     backend = tb._proxy_backend(tmp_path, docker, factory)
 
+    real_close = bk.close_run
+
     def boom(*a: Any, **k: Any) -> None:
         raise bk.JournalError("down")
 
@@ -128,7 +133,7 @@ def test_recover_bad_input_after_a_crash_changes_nothing(
     with pytest.raises(HandOver):
         backend.run(tb._req(tmp_path))
     run_id = next(iter(budget.view().runs))
-    monkeypatch.undo()
+    monkeypatch.setattr(bk, "close_run", real_close)  # restore only close_run; keep ok_host
     with pytest.raises(rc.RecoveryRefused):  # a wrong key: recovery refuses, writes nothing
         rc.recover_open_run(
             budget, run_id, key="sk-ant-api" + "Z9y8X7w6" * 4, workspace=tmp_path, runner=docker
