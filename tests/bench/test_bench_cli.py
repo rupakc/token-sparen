@@ -152,7 +152,7 @@ def test_status_prints_no_secret(
     assert SECRET not in text and "sk-ant" not in text
     assert "screening" in text and "confirmation" in text
     assert "baseline" in text and "token-sparen" in text
-    assert "quota" in text and "breaker" in text
+    assert "breaker" in text
 
 
 @pytest.mark.skipif(os.name == "nt", reason="real workspaces are refused on Windows")
@@ -221,18 +221,10 @@ def test_dry_workspace_cannot_publish_or_run_real(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="real workspaces are refused on Windows")
-def test_quota_set_records_an_owner_reading(
-    no_real_tools: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    ws = tmp_path / "q"
-    rc = cli.main(["quota", "set", "--weekly", "12", "--five-hour", "30", "--out", str(ws)])
-    assert rc == 0
-    recs = read_jsonl(no_real_tools / "quota.jsonl")
-    kinds = {r["quota_kind"]: r for r in recs}
-    assert kinds["weekly"]["utilization_pct"] == 12 and kinds["weekly"]["source"] == "owner"
-    assert kinds["five_hour"]["utilization_pct"] == 30
-    assert "recorded" in capsys.readouterr().out
-    assert cli.main(["quota", "set", "--weekly", "120", "--five-hour", "1", "--out", str(ws)]) == 2
+def test_quota_verb_is_removed(no_real_tools: Path, tmp_path: Path) -> None:
+    # D7: the Max-subscription quota is gone, and with it the `quota set` command
+    with pytest.raises(SystemExit):
+        cli.main(["quota", "set", "--weekly", "12", "--five-hour", "30", "--out", str(tmp_path)])
 
 
 def test_report_refuses_stale_or_advisory_gate(
@@ -418,7 +410,6 @@ def test_windows_refuses_real_workspaces_before_writing(
 ) -> None:
     monkeypatch.setattr(sc, "_HOST_OS", "nt")
     for argv in (
-        ["quota", "set", "--weekly", "1", "--five-hour", "1"],
         ["freeze", "--stage", "screening", "--ref", "v0.5.0-screen1"],
         ["prepare", "toolchain"],
         ["anchors", "publish"],

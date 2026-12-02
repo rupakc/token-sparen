@@ -63,7 +63,6 @@ from bench.ledger import (
     read_jsonl,
     record_sha256,
 )
-from bench.quota import QuotaPolicy
 from token_sparen.store.jsonstore import locked
 
 ANCHORS_FILE = "anchors.jsonl"
@@ -78,9 +77,9 @@ ANCHOR_KEYS = (
     "graded_runs",  # confirmation ends with a graded status in it
     "plan_sha256",  # the recorded plan's hash (None before the plan)
 )
-# re-review N8: at most this many graded runs between consecutive publications (the per-window
-# run cap of the quota policy), and the first publication anchors the plan before any run
-RUN_CAP = QuotaPolicy().max_runs_per_window
+# re-review N8: at most this many graded runs between consecutive publications, and the first
+# publication anchors the plan before any run (D7: the literal 4, formerly the quota window cap)
+RUN_CAP = 4
 
 
 def anchors_path(ledger: Ledger) -> Path:

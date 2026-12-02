@@ -90,7 +90,6 @@ from bench.quota import (
     FIVE_HOURS_S,
     Account,
     QuotaPolicy,
-    QuotaReading,
     per_run_weekly_pct,
 )
 from bench.report import ReportError, build_report
@@ -1337,14 +1336,6 @@ def _status_lines(ws: Workspace) -> Iterator[str]:
         last = pauses[-1] if pauses else None
         breaker = "tripped" if last and last.get("reason") == "breaker" else "ok"
         yield f"  last pause: {last.get('reason') if last else 'none'}; breaker {breaker}"
-    readings = Account(ws.account).readings()
-    for kind in ("weekly", "five_hour"):
-        latest = max((r for r in readings if r.kind == kind), key=lambda r: r.at, default=None)
-        if latest is None:
-            yield f"quota {kind}: no reading"
-        else:
-            when = dt.datetime.fromtimestamp(latest.at, dt.UTC).isoformat(timespec="minutes")
-            yield f"quota {kind}: {latest.utilization_pct} ({latest.source}, {when})"
 
 
 # --------------------------------------------------------------------------- commands
@@ -1514,40 +1505,6 @@ def _dry_pipeline(ws: Workspace, stages: Sequence[str], arms: str | None) -> int
     return 0
 
 
-def cmd_quota(args: argparse.Namespace) -> int:
-    ws = open_workspace(args)
-    now = time.time()
-    for pct in (args.weekly, args.five_hour):
-        if not 0.0 <= pct <= 100.0:
-            raise CliError("readings are percentages between 0 and 100")
-    account = Account(ws.account)
-
-    def at(text: str | None) -> float | None:
-        if text is None:
-            return None
-        try:
-            when = dt.datetime.fromisoformat(text)
-        except ValueError as exc:
-            raise CliError(f"not an ISO timestamp: {text!r}") from exc
-        if when.tzinfo is None:
-            when = when.astimezone()
-        return when.timestamp()
-
-    try:
-        account.record_reading(
-            QuotaReading(now, "owner", "weekly", args.weekly, at(args.weekly_resets)), now=now
-        )
-        account.record_reading(
-            QuotaReading(now, "owner", "five_hour", args.five_hour, at(args.five_hour_resets)),
-            now=now,
-        )
-    except ValueError as exc:
-        raise CliError(f"reading refused: {exc}") from exc
-    stamp = dt.datetime.fromtimestamp(now, dt.UTC).isoformat(timespec="seconds")
-    print(f"owner readings recorded at {stamp}: weekly {args.weekly}, five-hour {args.five_hour}")
-    return 0
-
-
 def cmd_invalidate(args: argparse.Namespace) -> int:
     ws = open_workspace(args)
     if args.key:
@@ -1676,15 +1633,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_run)
-
-    p = sub.add_parser("quota", parents=[common], help="the owner's quota readings")
-    qsub = p.add_subparsers(dest="quota_cmd", required=True)
-    q = qsub.add_parser("set", parents=[common])
-    q.add_argument("--weekly", type=float, required=True)
-    q.add_argument("--five-hour", type=float, required=True)
-    q.add_argument("--weekly-resets")
-    q.add_argument("--five-hour-resets")
-    q.set_defaults(fn=cmd_quota)
 
     p = sub.add_parser("invalidate", parents=[common], help="reopen a key or a time range")
     p.add_argument("--key")
