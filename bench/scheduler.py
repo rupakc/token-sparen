@@ -92,23 +92,37 @@ CampaignStatus = Literal[
     "complete",
     "paused_five_hour",
     "paused_weekly",
+    "paused_budget",
+    "paused_pace",
+    "paused_rate",
     "paused_breaker",
     "paused_disk",
     "stopped_auth",
     "stopped_leak",
+    "stopped_budget",
+    "stopped_proxy",
+    "stopped_billing",
     "plugin_changed",
     "incomplete",
 ]
 EXIT_CODES: dict[CampaignStatus, int] = {
     "complete": 0,
+    # D7 (spec line 795): a run start refused for lack of scope funds / pace / rate.
     "paused_weekly": 3,
     "paused_five_hour": 4,
+    "paused_budget": 3,
+    "paused_pace": 4,
+    "paused_rate": 4,
     "incomplete": 5,
     "paused_breaker": 6,
     "stopped_auth": 7,
     "stopped_leak": 8,
     "plugin_changed": 9,
     "paused_disk": 10,
+    # D7 durable campaign stops (producers wired with the budget run-path part).
+    "stopped_budget": 12,
+    "stopped_proxy": 13,
+    "stopped_billing": 14,
 }
 DISK_FLOOR_GB = 30.0
 BENCH_LOCK = "bench"  # the shared one-container lock `bench.lock` (grading takes it too)

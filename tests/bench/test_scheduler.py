@@ -784,13 +784,29 @@ def test_exit_codes() -> None:
         "complete": 0,
         "paused_weekly": 3,
         "paused_five_hour": 4,
+        "paused_budget": 3,
+        "paused_pace": 4,
+        "paused_rate": 4,
         "incomplete": 5,
         "paused_breaker": 6,
         "stopped_auth": 7,
         "stopped_leak": 8,
         "plugin_changed": 9,
         "paused_disk": 10,
+        "stopped_budget": 12,
+        "stopped_proxy": 13,
+        "stopped_billing": 14,
     }
+    # the D7 taxonomy (spec line 795)
+    for name, code in {
+        "paused_budget": 3,
+        "paused_pace": 4,
+        "paused_rate": 4,
+        "stopped_budget": 12,
+        "stopped_proxy": 13,
+        "stopped_billing": 14,
+    }.items():
+        assert sc.EXIT_CODES[name] == code
 
 
 def test_unknown_task_or_arm_leaves_campaign_incomplete(tmp_path: Path) -> None:
