@@ -26,8 +26,8 @@ from typing import Any, Literal
 from bench import budget as bd
 from bench import cli, streamjson
 from bench import proxy_policy as pp
-from bench.budget import Budget, State
-from bench.budget_log import JournalInvalid, JournalLost, JournalMissing
+from bench.budget import Budget, State, new_id
+from bench.budget_log import JournalError, JournalInvalid, JournalLost, JournalMissing
 from bench.credentials import CliError
 
 ACCOUNT_ENV = bd.ACCOUNT_ENV
@@ -205,8 +205,56 @@ def cmd_budget(args: argparse.Namespace) -> int:
     return handlers[args.verb](args)
 
 
+def _open_journal(account: Path) -> Budget:
+    """The journal `Budget`, creating a fresh one only when there is no ``budget/`` at all; a lost
+    or malformed journal is refused (spec: nothing recreates it)."""
+    b = Budget(account)
+    try:
+        b.view()
+    except JournalMissing:
+        return Budget.create(account)
+    except (JournalLost, JournalInvalid) as exc:
+        raise CliError(
+            f"the budget state is broken; a real command never recreates it ({exc})"
+        ) from exc
+    return b
+
+
 def cmd_budget_init(args: argparse.Namespace) -> int:
-    raise NotImplementedError
+    account = _require_real_state(os.environ)
+    ws = cli.open_workspace(args)
+    campaign = args.campaign
+    ws.bind_campaign(campaign)  # id format + refuse a different already-bound campaign
+    workspace = os.path.realpath(ws.root)
+    ws_sha = hashlib.sha256(workspace.encode("utf-8")).hexdigest()
+
+    def build(state: State) -> dict[str, Any] | None:
+        if _campaign_for_workspace(state, ws) is not None:
+            return None  # the pair already has an init: a no-op (bind caught a different one)
+        return {
+            "kind": "init",
+            "budget_id": new_id(),
+            "campaign": campaign,
+            "workspace": workspace,
+            "workspace_sha256": ws_sha,
+        }
+
+    b = _open_journal(account)
+    try:
+        wrote = b.write(build)
+        state = b.view()
+    except JournalError as exc:
+        raise CliError(f"budget init refused: {exc}") from exc
+    campaign_rec = _campaign_for_workspace(state, ws)
+    assert campaign_rec is not None
+    binding = {"host_id": state.host_id, "budget_id": campaign_rec.budget_id, "campaign": campaign}
+    path = ws.root / "budget.json"
+    if wrote is not None:  # a fresh init always writes the binding
+        cli._write_json(path, binding)
+    elif not path.is_file() and not campaign_rec.authorised:  # restore only before authorise
+        cli._write_json(path, binding)
+    print(f"budget init: campaign {campaign} is ready ({campaign_rec.budget_id[:12]})")
+    return 0
 
 
 def cmd_budget_authorise(args: argparse.Namespace) -> int:

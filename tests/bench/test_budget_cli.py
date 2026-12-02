@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -118,3 +120,92 @@ def test_budget_group_parses(tmp_path: Path) -> None:
     assert args.verb == "status" and args.fn is budget_cli.cmd_budget
     with pytest.raises(SystemExit):
         parser.parse_args(["budget", "frobnicate", "--out", str(tmp_path / "ws")])
+
+
+# --- Task 2: budget init ------------------------------------------------------------------------
+
+
+def _records(account: Path) -> list[dict[str, Any]]:
+    path = account / "budget" / "journal.jsonl"
+    if not path.is_file():
+        return []
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x]
+
+
+def _wsdir(tmp_path: Path, name: str = "ws") -> Path:
+    root = tmp_path / name
+    root.mkdir(mode=0o700, exist_ok=True)
+    return root
+
+
+def _init(ws: Path, campaign: str = "m5") -> int:
+    return cli.main(["budget", "init", "--out", str(ws), "--campaign", campaign])
+
+
+def test_init_creates_journal_budget_json_and_record(tmp_path: Path, home: Path) -> None:
+    account = _account(home)
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    recs = _records(account)
+    assert [r["kind"] for r in recs] == ["host", "init"]
+    init = recs[1]
+    assert "workspace" in init and "workspace_path" not in init
+    assert init["workspace_sha256"] == _sha(init["workspace"])
+    assert init["campaign"] == "m5"
+    binding = json.loads((Path(os.path.realpath(ws)) / "budget.json").read_text("utf-8"))
+    assert binding["campaign"] == "m5" and binding["budget_id"] == init["budget_id"]
+
+
+def test_init_repeat_on_ready_is_a_noop(tmp_path: Path, home: Path) -> None:
+    account = _account(home)
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    assert _init(ws) == 0  # identical repeat
+    assert [r["kind"] for r in _records(account)] == ["host", "init"]  # no second init
+
+
+def test_init_restores_a_missing_budget_json_before_authorise(tmp_path: Path, home: Path) -> None:
+    account = _account(home)
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    binding = Path(os.path.realpath(ws)) / "budget.json"
+    binding.unlink()
+    assert _init(ws) == 0
+    assert binding.is_file()  # restored while the campaign has no authorise
+    assert [r["kind"] for r in _records(account)] == ["host", "init"]
+
+
+def test_init_refuses_a_second_campaign_in_one_workspace(tmp_path: Path, home: Path) -> None:
+    ws = _wsdir(tmp_path)
+    assert _init(ws, "m5") == 0
+    assert _init(ws, "other") == 2  # the workspace already holds a campaign
+    assert [r["kind"] for r in _records(_account(home))] == ["host", "init"]
+
+
+def test_init_does_not_restore_budget_json_after_authorise(tmp_path: Path, home: Path) -> None:
+    account = _account(home)
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    recs = _records(account)
+    bid = recs[1]["budget_id"]
+    # seed an authorise for the campaign directly through the engine
+    b = Budget(account)
+    b.write(
+        lambda s: {
+            "kind": "authorise",
+            "budget_id": bid,
+            "scope": "smoke-screening",
+            "cap": 1000,
+            "r": 100,
+            "provider_limit": 10_000,
+            "price_date": "2026-11-30",
+            "price_sha256": _sha("p"),
+            "policy_sha256": _sha("q"),
+            "global_inference": True,
+            "no_priority_tier": True,
+        }
+    )
+    binding = Path(os.path.realpath(ws)) / "budget.json"
+    binding.unlink()
+    assert _init(ws) == 0  # still a no-op
+    assert not binding.is_file()  # not restored once the campaign is authorised
