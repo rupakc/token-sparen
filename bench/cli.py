@@ -1669,6 +1669,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("anchors", parents=[common], help="publish the confirmation anchors")
     p.add_argument("action", choices=("publish",))
     p.set_defaults(fn=cmd_anchors)
+
+    from bench import budget_cli
+
+    budget_cli.add_parser(sub, common)
     return parser
 
 

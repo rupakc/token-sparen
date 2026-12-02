@@ -1,0 +1,225 @@
+"""The owner ``budget`` CLI verbs: ``init``, ``authorise``, ``status``, ``end-campaign`` and
+``clear-stop`` (plan ``2026-12-02-e4-budget-cli.md``; spec ``2026-11-30-e4-credential-proxy.md``,
+D5).
+
+Each verb opens the host-global journal under the real account state directory
+(``<home>/.token-sparen-bench/budget/journal.jsonl``) and drives `bench.budget.Budget`, which owns
+the journal lock. The CLI adds only what the engine cannot see: the identity refusal, the
+``new``/``ready``/``broken`` state machine, the price-date window, the price-table and policy
+hashes, the ``W/budget.json`` and ``workspace.json`` binding, and the account lock for
+``end-campaign``. Every journal checked inside a `Budget.write` ``build`` closure is atomic with
+the write; `build` returning ``None`` writes nothing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import os
+from collections.abc import Mapping
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Literal
+
+from bench import budget as bd
+from bench import cli, streamjson
+from bench import proxy_policy as pp
+from bench.budget import Budget, State
+from bench.budget_log import JournalInvalid, JournalLost, JournalMissing
+from bench.credentials import CliError
+
+ACCOUNT_ENV = bd.ACCOUNT_ENV
+ACCOUNT_DIRNAME = bd.ACCOUNT_DIRNAME
+PRICE_WINDOW_DAYS = 7  # the price date is today or at most 7 days before (spec l.385)
+SCOPES = ("smoke-screening", "screening", "smoke-confirmation", "confirmation")
+
+BudgetState = Literal["new", "ready", "broken"]
+
+
+# --- identity and paths -------------------------------------------------------------------------
+
+
+def _pwd_home() -> Path:
+    """The home directory from the password database (the monkeypatch seam for tests)."""
+    import pwd
+
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _require_real_state(environ: Mapping[str, str]) -> Path:
+    """The real account state directory (``<home>/.token-sparen-bench``), refusing a set
+    ``TOKEN_SPAREN_BENCH_STATE`` or a ``$HOME`` that differs from the password database's home
+    (spec l.455-457)."""
+    home = _pwd_home()
+    if environ.get(ACCOUNT_ENV) is not None:
+        raise CliError(
+            f"the budget commands use the real state only; unset {ACCOUNT_ENV} (it is for dry runs)"
+        )
+    host_home = environ.get("HOME")
+    if host_home is not None and host_home != str(home):
+        raise CliError("$HOME differs from the account owner's home; the budget state is refused")
+    return home / ACCOUNT_DIRNAME
+
+
+def _policy_path() -> Path:
+    """The committed proxy policy file (the seam tests point at a stage-bearing policy)."""
+    return cli.REPO / "bench" / "data" / "proxy_policy.toml"
+
+
+# --- hashes -------------------------------------------------------------------------------------
+
+
+def _price_sha256() -> str:
+    """A canonical sha256 of the committed price table (spec: the authorisation holds the sha256
+    of the table, so a changed table refuses later runs until re-authorisation)."""
+    doc = {
+        "id": streamjson.PRICE_TABLE_ID,
+        "models": {m: dataclasses.asdict(p) for m, p in streamjson.PRICE_TABLE.items()},
+    }
+    text = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def _policy_sha256(stage: str) -> str:
+    """The resolved policy hash of ``stage``; refuses (spec l.383) a stage with no section in the
+    policy, since `load_policy` resolves exactly one stage and raises when it is absent."""
+    try:
+        return pp.load_policy(_policy_path(), stage).sha256
+    except pp.PolicyError as exc:
+        raise CliError(f"the scope's stage {stage!r} is not in the policy: {exc}") from exc
+
+
+# --- state detection ----------------------------------------------------------------------------
+
+
+def _read_budget_json(ws: cli.Workspace) -> dict[str, Any] | None:
+    path = ws.root / "budget.json"
+    if not path.is_file():
+        return None
+    return cli._read_json(path, "budget binding")
+
+
+def _campaign_for_workspace(state: State, ws: cli.Workspace) -> bd.Campaign | None:
+    ws_sha = hashlib.sha256(os.path.realpath(ws.root).encode("utf-8")).hexdigest()
+    for campaign in state.campaigns.values():
+        if campaign.workspace_sha256 == ws_sha:
+            return campaign
+    return None
+
+
+def _budget_state(ws: cli.Workspace, account: Path) -> BudgetState:
+    """``new``/``ready``/``broken`` for this workspace (spec l.470-476). Reads ``W/budget.json``
+    from the filesystem and the journal via `Budget.view`."""
+    binding = _read_budget_json(ws)
+    try:
+        state = Budget(account).view()
+    except JournalMissing:  # no budget/ at all
+        return "new" if binding is None else "broken"
+    except (JournalLost, JournalInvalid):  # a lost or malformed journal
+        return "broken"
+    campaign = _campaign_for_workspace(state, ws)
+    if binding is None:
+        # a valid journal with no init for this workspace is new; an init record without a
+        # budget.json is an interrupted init (broken until init is repeated)
+        return "new" if campaign is None else "broken"
+    if campaign is None:
+        return "broken"
+    agree = (
+        binding.get("host_id") == state.host_id
+        and binding.get("budget_id") == campaign.budget_id
+        and binding.get("campaign") == campaign.campaign
+    )
+    return "ready" if agree else "broken"
+
+
+def _budget_id(state: State, campaign: str) -> str:
+    """The random budget id of ``campaign`` in the host journal (`CliError` if absent)."""
+    for c in state.campaigns.values():
+        if c.campaign == campaign:
+            return c.budget_id
+    raise CliError(f"no campaign {campaign!r} in the budget journal")
+
+
+# --- amounts ------------------------------------------------------------------------------------
+
+
+def _micro_usd(arg: str, what: str) -> int:
+    """``arg`` USD as integer micro-USD, rounded up (never via a binary float)."""
+    try:
+        value = Decimal(arg)
+    except InvalidOperation:
+        raise CliError(f"{what} must be a decimal amount of USD, got {arg!r}") from None
+    if value <= 0:
+        raise CliError(f"{what} must be above 0")
+    return int((value * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
+
+
+# --- dispatch -----------------------------------------------------------------------------------
+
+
+def add_parser(sub: Any, common: argparse.ArgumentParser) -> None:
+    """Add the ``budget`` command group and its sub-verbs to ``sub`` (spec D5)."""
+    p = sub.add_parser("budget", help="owner budget commands (create, authorise, control)")
+    verbs = p.add_subparsers(dest="verb", required=True)
+
+    init = verbs.add_parser("init", parents=[common], help="create or repair a campaign")
+    init.add_argument("--campaign", required=True)
+    init.set_defaults(fn=cmd_budget)
+
+    auth = verbs.add_parser("authorise", parents=[common], help="authorise a scope's cap")
+    auth.add_argument("--campaign", required=True)
+    auth.add_argument("--scope", choices=SCOPES, required=True)
+    auth.add_argument("--usd", required=True, help="the scope cap in USD")
+    auth.add_argument("--run-cap-usd", required=True, help="R, the per-run cap in USD")
+    auth.add_argument("--price-confirmed-on", required=True, help="YYYY-MM-DD live-pricing check")
+    auth.add_argument("--provider-limit-usd", required=True, help="L, the provider backstop in USD")
+    auth.add_argument("--attest-global-inference", action="store_true")
+    auth.add_argument("--attest-no-priority-tier", action="store_true")
+    auth.set_defaults(fn=cmd_budget)
+
+    status = verbs.add_parser("status", parents=[common], help="caps, spend and stops (no secrets)")
+    status.set_defaults(fn=cmd_budget)
+
+    end = verbs.add_parser("end-campaign", parents=[common], help="end a campaign for good")
+    end.add_argument("--campaign", required=True)
+    end.add_argument("--reason", required=True)
+    end.set_defaults(fn=cmd_budget)
+
+    clear = verbs.add_parser("clear-stop", parents=[common], help="clear one stop")
+    clear.add_argument("--campaign", required=True)
+    clear.add_argument("--stop", required=True)
+    clear.add_argument("--reason", required=True)
+    clear.set_defaults(fn=cmd_budget)
+
+
+def cmd_budget(args: argparse.Namespace) -> int:
+    handlers = {
+        "init": cmd_budget_init,
+        "authorise": cmd_budget_authorise,
+        "status": cmd_budget_status,
+        "end-campaign": cmd_budget_end_campaign,
+        "clear-stop": cmd_budget_clear_stop,
+    }
+    return handlers[args.verb](args)
+
+
+def cmd_budget_init(args: argparse.Namespace) -> int:
+    raise NotImplementedError
+
+
+def cmd_budget_authorise(args: argparse.Namespace) -> int:
+    raise NotImplementedError
+
+
+def cmd_budget_status(args: argparse.Namespace) -> int:
+    raise NotImplementedError
+
+
+def cmd_budget_end_campaign(args: argparse.Namespace) -> int:
+    raise NotImplementedError
+
+
+def cmd_budget_clear_stop(args: argparse.Namespace) -> int:
+    raise NotImplementedError
