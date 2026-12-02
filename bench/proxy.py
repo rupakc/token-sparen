@@ -161,6 +161,8 @@ class ProxyReport:
     betas: frozenset[str]  # at most _NAME_CAP
     betas_overflow: bool
     observed: Observed | None  # record mode only
+    models: frozenset[str] = frozenset()  # models forwarded (priced); at most _NAME_CAP
+    models_overflow: bool = False
 
 
 class _ConnectFailed(Exception):
@@ -292,6 +294,8 @@ class Proxy:
         self._last_failure: Failure | None = None
         self._betas: set[str] = set()
         self._betas_overflow = False
+        self._models: set[str] = set()  # models forwarded (priced); under _stats_lock
+        self._models_overflow = False
         self._revoked = threading.Event()  # nothing is counted toward last_failure after it
 
         self._charge_lock = threading.Lock()  # serialises my settles and gate.finish
@@ -716,6 +720,12 @@ class Proxy:
                 if ticket is not None:
                     with self._stats_lock:
                         self._requests += 1
+                        if model in self._models:
+                            pass
+                        elif len(self._models) >= _NAME_CAP:
+                            self._models_overflow = True
+                        else:
+                            self._models.add(model)
                     return self._relay_messages(conn, req, upstream, ticket, head, model)
                 return self._relay_count_tokens(conn, req, upstream, head)
             finally:
@@ -984,6 +994,8 @@ class Proxy:
                 betas=frozenset(self._betas),
                 betas_overflow=self._betas_overflow,
                 observed=observed,
+                models=frozenset(self._models),
+                models_overflow=self._models_overflow,
             )
 
     # --- record mode and betas ----------------------------------------------------------------

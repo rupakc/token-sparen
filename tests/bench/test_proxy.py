@@ -547,6 +547,19 @@ def test_a_stream_passes_through(harness_factory: Callable[..., Harness]) -> Non
     assert req.get("Host") == [f"127.0.0.1:{h.upstream.port}"]
 
 
+def test_report_lists_the_forwarded_model(harness_factory: Callable[..., Harness]) -> None:
+    # D6 `end.proxy.models`: the report names every model the proxy priced/forwarded
+    h = harness_factory(echo_known)
+    c = h.client()
+    c.send(request(h.proxy))
+    assert c.head()[0] == 200
+    c.read_chunked()  # drain so the response ends and its charge settles
+    report = h.proxy.close()
+    assert report.models == frozenset({SONNET})
+    assert report.models_overflow is False
+    assert report.requests == 1
+
+
 def test_request_headers(harness_factory: Callable[..., Harness]) -> None:
     h = harness_factory(echo_known)
     c = h.client()
