@@ -17,6 +17,12 @@ from bench import budget_cli, cli
 from bench.budget import Budget, State, new_id
 from bench.credentials import CliError
 
+# Budget verbs are real commands (they go through open_workspace's host check); they are refused
+# on Windows exactly like the other real-command tests (open_workspace -> _require_benchmark_host).
+pytestmark = pytest.mark.skipif(
+    os.name == "nt", reason="real budget commands are refused on Windows (POSIX-only)"
+)
+
 ACCOUNT_ENV = bd.ACCOUNT_ENV
 
 
