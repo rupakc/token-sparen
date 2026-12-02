@@ -357,3 +357,128 @@ def test_authorise_refuses_a_new_or_broken_campaign(
     ws_new = _wsdir(tmp_path, "new")
     # a bound-but-uninitialised workspace is new; authorise refuses it
     assert _authorise(ws_new) == 2
+
+
+# --- Task 4: budget status ----------------------------------------------------------------------
+
+
+def _open_or_create(account: Path) -> Budget:
+    try:
+        return Budget.create(account)
+    except bd.budget_log.JournalExists:
+        return Budget(account)
+
+
+def _seed_stopped_run(
+    account: Path, ws: cli.Workspace, *, campaign: str = "m5", reason: str = "key_leak"
+) -> tuple[str, str]:
+    """Seed host -> init -> authorise -> stage_fixed -> run_open -> stop -> run_close through the
+    engine, plus ``W/budget.json``; return (budget_id, stop_id)."""
+    workspace = os.path.realpath(ws.root)
+    ws_sha = _sha(workspace)
+    policy_sha, price_sha = _sha("policy"), _sha("prices")
+    b = _open_or_create(account)
+    init = b.write(
+        lambda s: {
+            "kind": "init",
+            "budget_id": new_id(),
+            "campaign": campaign,
+            "workspace": workspace,
+            "workspace_sha256": ws_sha,
+        }
+    )
+    assert init is not None
+    bid = str(init["budget_id"])
+    b.write(
+        lambda s: {
+            "kind": "authorise",
+            "budget_id": bid,
+            "scope": "screening",
+            "cap": 10_000,
+            "r": 100,
+            "provider_limit": 10_000,
+            "price_date": "2026-11-30",
+            "price_sha256": price_sha,
+            "policy_sha256": policy_sha,
+            "global_inference": True,
+            "no_priority_tier": True,
+        }
+    )
+    b.write(
+        lambda s: {
+            "kind": "stage_fixed",
+            "budget_id": bid,
+            "stage": "screening",
+            "header": {"campaign": campaign, "arms": ["baseline"]},
+            "r": 100,
+            "price_date": "2026-11-30",
+            "policy_sha256": policy_sha,
+            "prices": {"claude-sonnet-5-5": {"input": 2.0}},
+            "plan": None,
+            "plan_sha256": None,
+        }
+    )
+    run_id = new_id()
+    b.write(
+        lambda s: {
+            "kind": "run_open",
+            "budget_id": bid,
+            "run_id": run_id,
+            "scope": "screening",
+            "key_id": "m5/screening/baseline/0/t",
+            "attempt": 1,
+            "run_dir": "runs/screening/ab/cd",
+            "r": 100,
+            "m": 50,
+            "rehearsal_id": _sha("rehearsal"),
+            "fingerprint": "f" * 16,
+        }
+    )
+    stop_id = new_id()
+    fp = "f" * 16 if reason in ("key_leak", "unscanned") else None
+    b.write(
+        lambda s: {
+            "kind": "stop",
+            "budget_id": bid,
+            "stop_id": stop_id,
+            "run_id": run_id,
+            "reason": reason,
+            "fingerprint": fp,
+        }
+    )
+    b.write(lambda s: {"kind": "run_close", "budget_id": bid, "run_id": run_id})
+    state = b.view()
+    cli._write_json(
+        ws.root / "budget.json",
+        {"host_id": state.host_id, "budget_id": bid, "campaign": campaign},
+    )
+    return bid, stop_id
+
+
+def test_status_lists_caps_spend_and_stops_without_secrets(
+    tmp_path: Path, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    account = _account(home)
+    ws = _ws(tmp_path)
+    _seed_stopped_run(account, ws)
+    salt = Budget(account).view().salt
+    assert cli.main(["budget", "status", "--out", str(ws.root)]) == 0
+    out = capsys.readouterr().out
+    assert "screening" in out and "cap" in out and "key_leak" in out
+    assert "sk-ant" not in out and salt not in out
+
+
+def test_status_warns_on_new_and_broken_without_a_traceback(
+    tmp_path: Path, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    account = _account(home)
+    ws_new = _wsdir(tmp_path, "new")
+    assert cli.main(["budget", "status", "--out", str(ws_new)]) == 0
+    assert "budget status" in capsys.readouterr().out
+    # a lost journal: a budget/ directory with no valid journal
+    (account / "budget").mkdir(parents=True, mode=0o700)
+    os.chmod(account / "budget", 0o700)
+    ws_lost = _wsdir(tmp_path, "lost")
+    cli._write_json(ws_lost / "budget.json", {"host_id": "a", "budget_id": "b", "campaign": "m5"})
+    assert cli.main(["budget", "status", "--out", str(ws_lost)]) == 0
+    assert "warning" in capsys.readouterr().out.lower()

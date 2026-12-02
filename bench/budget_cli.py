@@ -324,8 +324,47 @@ def cmd_budget_authorise(args: argparse.Namespace) -> int:
     return 0
 
 
+def _usd(micro: int) -> str:
+    return f"${Decimal(micro) / 1_000_000:.6f}"
+
+
+def _status_lines(state: State) -> list[str]:
+    """One block per campaign: scopes (cap/spent/R), uncleared stops, whether a run is open and
+    the ended flag. Never the host salt or any key (no secrets)."""
+    lines = [f"budget host {state.host_id[:12]}: {len(state.campaigns)} campaign(s)"]
+    open_bid = state.runs[state.open_run].budget_id if state.open_run is not None else None
+    for campaign in state.campaigns.values():
+        flag = "ended" if campaign.ended else "active"
+        running = ", a run is open" if campaign.budget_id == open_bid else ""
+        lines.append(f"campaign {campaign.campaign} ({flag}{running})")
+        for scope, auth in sorted(campaign.authorised.items()):
+            spent = campaign.spent.get(scope, 0)
+            lines.append(
+                f"  {scope}: cap {_usd(int(auth['cap']))} spent {_usd(spent)} "
+                f"R {_usd(int(auth['r']))}"
+            )
+        for stop_id, reason in sorted(campaign.uncleared.items()):
+            retired = ", key retired" if reason in bd.RETIRING else ""
+            lines.append(f"  uncleared stop {stop_id[:12]} ({reason}{retired})")
+    return lines
+
+
 def cmd_budget_status(args: argparse.Namespace) -> int:
-    raise NotImplementedError
+    account = _require_real_state(os.environ)
+    ws = cli.open_workspace(args)  # located only for the broken-state warning (spec l.480)
+    try:
+        state = Budget(account).view()
+    except JournalMissing:
+        print("budget status: no budget state on this host yet (`budget init` creates it)")
+        return 0
+    except (JournalLost, JournalInvalid) as exc:
+        print(f"budget status: warning, the budget journal cannot be read ({exc})")
+        return 0
+    if _budget_state(ws, account) == "broken":
+        print("budget status: warning, this workspace's budget state is broken")
+    for line in _status_lines(state):
+        print(line)
+    return 0
 
 
 def cmd_budget_end_campaign(args: argparse.Namespace) -> int:
