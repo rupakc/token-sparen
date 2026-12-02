@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime as dt
 import hashlib
 import json
 import os
@@ -27,7 +28,13 @@ from bench import budget as bd
 from bench import cli, streamjson
 from bench import proxy_policy as pp
 from bench.budget import Budget, State, new_id
-from bench.budget_log import JournalError, JournalInvalid, JournalLost, JournalMissing
+from bench.budget_log import (
+    JournalError,
+    JournalFailed,
+    JournalInvalid,
+    JournalLost,
+    JournalMissing,
+)
 from bench.credentials import CliError
 
 ACCOUNT_ENV = bd.ACCOUNT_ENV
@@ -257,8 +264,64 @@ def cmd_budget_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_price_date(date_str: str) -> None:
+    """The live-pricing date must be a valid ISO date, today or at most ``PRICE_WINDOW_DAYS``
+    before, never in the future (spec l.385)."""
+    try:
+        day = dt.date.fromisoformat(date_str)
+    except ValueError:
+        raise CliError("--price-confirmed-on must be an ISO date (YYYY-MM-DD)") from None
+    today = dt.date.today()
+    if day > today:
+        raise CliError("--price-confirmed-on cannot be in the future")
+    if (today - day).days > PRICE_WINDOW_DAYS:
+        raise CliError(
+            f"--price-confirmed-on must be today or at most {PRICE_WINDOW_DAYS} days before"
+        )
+
+
 def cmd_budget_authorise(args: argparse.Namespace) -> int:
-    raise NotImplementedError
+    account = _require_real_state(os.environ)
+    ws = cli.open_workspace(args)
+    campaign, scope = args.campaign, args.scope
+    if not (args.attest_global_inference and args.attest_no_priority_tier):
+        raise CliError("--attest-global-inference and --attest-no-priority-tier are both required")
+    _check_price_date(args.price_confirmed_on)
+    stage = scope.removeprefix("smoke-")
+    policy_sha = _policy_sha256(stage)  # also refuses a stage with no section in the policy
+    price_sha = _price_sha256()
+    cap = _micro_usd(args.usd, "--usd")
+    r = _micro_usd(args.run_cap_usd, "--run-cap-usd")
+    provider_limit = _micro_usd(args.provider_limit_usd, "--provider-limit-usd")
+    state_kind = _budget_state(ws, account)
+    if state_kind != "ready":
+        raise CliError(f"budget authorise needs a ready campaign; this workspace is {state_kind}")
+
+    def build(state: State) -> dict[str, Any]:
+        return {
+            "kind": "authorise",
+            "budget_id": _budget_id(state, campaign),
+            "scope": scope,
+            "cap": cap,
+            "r": r,
+            "provider_limit": provider_limit,
+            "price_date": args.price_confirmed_on,
+            "price_sha256": price_sha,
+            "policy_sha256": policy_sha,
+            "global_inference": True,
+            "no_priority_tier": True,
+        }
+
+    try:
+        Budget(account).write(build)
+    except JournalFailed as exc:
+        raise CliError(
+            f"budget authorise: the result is unknown; run `budget status` to see it ({exc})"
+        ) from exc
+    except JournalError as exc:
+        raise CliError(f"budget authorise refused: {exc}") from exc
+    print(f"budget authorise: {scope} cap {args.usd} USD (R {args.run_cap_usd} USD)")
+    return 0
 
 
 def cmd_budget_status(args: argparse.Namespace) -> int:

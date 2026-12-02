@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -209,3 +210,150 @@ def test_init_does_not_restore_budget_json_after_authorise(tmp_path: Path, home:
     binding.unlink()
     assert _init(ws) == 0  # still a no-op
     assert not binding.is_file()  # not restored once the campaign is authorised
+
+
+# --- Task 3: budget authorise -------------------------------------------------------------------
+
+
+def _toml(value: Any) -> str:
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{json.dumps(k)} = {_toml(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_toml, value)) + "]"
+    return json.dumps(value)
+
+
+def _stage_section(model: str, *aux: str) -> dict[str, Any]:
+    models = (model, *aux)
+    return {
+        "model": model,
+        "fields": ["max_tokens", "messages", "model", "system", "tools"],
+        "tool_types": ["bash_20250124"],
+        "content_types": ["text"],
+        "context_edits": ["clear_tool_uses_20250919"],
+        "aliases": {m: [] for m in models},
+        "locations": {m: ["global"] for m in models},
+    }
+
+
+def _write_policy(
+    tmp_path: Path, *, stages: tuple[str, ...] = ("screening", "confirmation")
+) -> Path:
+    sonnet, opus, haiku = "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"
+    doc: dict[str, Any] = {
+        "models": {m: {"ctx": 1_000_000, "max_output": 128_000} for m in (sonnet, opus, haiku)},
+    }
+    if "screening" in stages:
+        doc["screening"] = _stage_section(sonnet, haiku)
+    if "confirmation" in stages:
+        doc["confirmation"] = _stage_section(opus)
+    path = tmp_path / "policy.toml"
+    path.write_text("".join(f"{json.dumps(k)} = {_toml(v)}\n" for k, v in doc.items()), "utf-8")
+    return path
+
+
+@pytest.fixture
+def policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = _write_policy(tmp_path)
+    monkeypatch.setattr(budget_cli, "_policy_path", lambda: path)
+    return path
+
+
+def _authorise(ws: Path, **over: str) -> int:
+    today = dt.date.today().isoformat()
+    opts = {
+        "--campaign": "m5",
+        "--scope": "screening",
+        "--usd": "1.2345678",
+        "--run-cap-usd": "0.5",
+        "--price-confirmed-on": today,
+        "--provider-limit-usd": "2",
+    }
+    opts.update({f"--{k}": v for k, v in over.items()})
+    argv = ["budget", "authorise", "--out", str(ws)]
+    for k, v in opts.items():
+        argv += [k, v]
+    argv += ["--attest-global-inference", "--attest-no-priority-tier"]
+    return cli.main(argv)
+
+
+def test_authorise_writes_the_record_with_micro_usd_and_hashes(
+    tmp_path: Path, home: Path, policy: Path
+) -> None:
+    account = _account(home)
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    assert _authorise(ws) == 0
+    auth = [r for r in _records(account) if r["kind"] == "authorise"][-1]
+    assert auth["scope"] == "screening"
+    assert auth["cap"] == 1_234_568  # ceil(1.2345678 * 1e6)
+    assert auth["r"] == 500_000 and auth["provider_limit"] == 2_000_000
+    assert auth["price_date"] == dt.date.today().isoformat()
+    assert auth["global_inference"] is True and auth["no_priority_tier"] is True
+    import bench.proxy_policy as pp
+
+    assert auth["policy_sha256"] == pp.load_policy(policy, "screening").sha256
+    assert auth["price_sha256"] == budget_cli._price_sha256()
+
+
+def test_authorise_rejects_rehearsal_and_unknown_scope_at_parse_time() -> None:
+    parser = cli.build_parser()
+    for scope in ("rehearsal", "bogus"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(
+                [
+                    "budget",
+                    "authorise",
+                    "--out",
+                    "w",
+                    "--campaign",
+                    "m5",
+                    "--scope",
+                    scope,
+                    "--usd",
+                    "1",
+                    "--run-cap-usd",
+                    "1",
+                    "--price-confirmed-on",
+                    "2026-11-30",
+                    "--provider-limit-usd",
+                    "1",
+                ]
+            )
+
+
+def test_authorise_refuses_a_stale_or_future_price_date(
+    tmp_path: Path, home: Path, policy: Path
+) -> None:
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    stale = (dt.date.today() - dt.timedelta(days=8)).isoformat()
+    future = (dt.date.today() + dt.timedelta(days=1)).isoformat()
+    assert _authorise(ws, **{"price-confirmed-on": stale}) == 2
+    assert _authorise(ws, **{"price-confirmed-on": future}) == 2
+
+
+def test_authorise_refuses_a_scope_whose_stage_is_absent_from_the_policy(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    only_screening = _write_policy(tmp_path, stages=("screening",))
+    monkeypatch.setattr(budget_cli, "_policy_path", lambda: only_screening)
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    assert _authorise(ws, scope="confirmation") == 2
+
+
+def test_authorise_refuses_a_provider_limit_below_the_caps(
+    tmp_path: Path, home: Path, policy: Path
+) -> None:
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    assert _authorise(ws, usd="1", **{"provider-limit-usd": "0.5"}) == 2
+
+
+def test_authorise_refuses_a_new_or_broken_campaign(
+    tmp_path: Path, home: Path, policy: Path
+) -> None:
+    ws_new = _wsdir(tmp_path, "new")
+    # a bound-but-uninitialised workspace is new; authorise refuses it
+    assert _authorise(ws_new) == 2
