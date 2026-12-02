@@ -66,6 +66,7 @@ from bench.anchors import (
 from bench.arms import load_arms
 from bench.backends import BackendError, DockerBackend, FakeBackend, ImageBackend, RunOutcome
 from bench.backends import RunRequest as _RunRequest
+from bench.budget import default_account_dir
 from bench.credentials import EXIT_USAGE, TOKEN_FILE_ENV, CliError, read_token
 from bench.freeze import FreezeError, FrozenPlugin, FrozenPluginChanged, freeze, verify
 from bench.gate import GateRefused, GateResult
@@ -90,7 +91,6 @@ from bench.quota import (
     Account,
     QuotaPolicy,
     QuotaReading,
-    default_account_dir,
     per_run_weekly_pct,
 )
 from bench.report import ReportError, build_report
@@ -223,7 +223,7 @@ class Workspace:
     @property
     def account(self) -> Path:
         """The quota account: the workspace's own scripted one for a dry run, else the real
-        account-wide directory (`bench.quota.default_account_dir`)."""
+        account-wide directory (`bench.budget.default_account_dir`)."""
         return self.root / "dry-account" if self.dry_run else default_account_dir()
 
     @property

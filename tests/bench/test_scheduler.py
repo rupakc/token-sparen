@@ -24,6 +24,7 @@ from bench import arms as am
 from bench import backends as bk
 from bench import freeze as fz
 from bench import ledger as lg
+from bench import budget as bd
 from bench import quota as qt
 from bench import scheduler as sc
 from bench import tasks as tk
@@ -801,7 +802,7 @@ def test_second_scheduler_refused_account_wide(tmp_path: Path) -> None:
     other = tmp_path / "other-workspace"
     other.mkdir()
     account = other / "account"  # where `_ledger(other)` writes the owner readings
-    with qt.Account(account).hold():  # held by a scheduler of another workspace
+    with bd.account_lock(account):  # held by a scheduler of another workspace
         with pytest.raises(sc.SchedulerBusy):
             _run(other, ScriptBackend(), _keys(), account=account)
     assert _run(other, ScriptBackend(), _keys(), _ledger(other), account=account) == "complete"

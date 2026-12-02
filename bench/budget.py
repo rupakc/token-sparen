@@ -17,6 +17,7 @@ import copy
 import datetime as dt
 import hashlib
 import math
+import os
 import re
 import secrets
 import threading
@@ -38,6 +39,39 @@ from bench.budget_log import (
     JournalMissing,
     JournalUsage,
 )
+from token_sparen.store.jsonstore import StoreBusy, locked
+
+# The account lock and its location (moved from bench.quota, D7). The lock allows one scheduler per
+# account; `run`, `smoke` and `rehearse` hold it for their whole life.
+ACCOUNT_ENV = "TOKEN_SPAREN_BENCH_STATE"
+ACCOUNT_DIRNAME = ".token-sparen-bench"
+
+
+class AccountBusy(RuntimeError):
+    """Another scheduler holds the account lock."""
+
+
+def default_account_dir(environ: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    override = env.get(ACCOUNT_ENV)
+    return Path(override) if override else Path.home() / ACCOUNT_DIRNAME
+
+
+@contextmanager
+def account_lock(root: Path) -> Iterator[None]:
+    """The exclusive account lock ``<root>/account.lock`` for a scheduler's lifetime
+    (`AccountBusy` if another holds it)."""
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        cm = locked(root / "account", timeout=0)
+        cm.__enter__()
+    except StoreBusy as exc:
+        raise AccountBusy(f"another scheduler holds the bench account lock in {root}") from exc
+    try:
+        yield
+    finally:
+        cm.__exit__(None, None, None)
+
 
 SCOPES = frozenset({"smoke-screening", "screening", "smoke-confirmation", "confirmation"})
 REHEARSAL_SCOPE = "rehearsal"

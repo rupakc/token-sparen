@@ -30,7 +30,7 @@ from bench import pilot
 from bench import pilot_plan as pp
 from bench import pilot_state as ps
 from bench import pilot_verdict as pv
-from bench import quota as qt
+from bench import budget as bd
 from bench import streamjson as sj
 from bench import tasks as tk
 
@@ -402,7 +402,7 @@ def test_p1_abbreviated_and_unknown_options_are_refused(ready: World) -> None:
 def test_p2_changed_home_or_state_override_is_refused(
     ready: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    assert ps.STATE_ENV == qt.ACCOUNT_ENV and ps.STATE_PARENT == qt.ACCOUNT_DIRNAME
+    assert ps.STATE_ENV == bd.ACCOUNT_ENV and ps.STATE_PARENT == bd.ACCOUNT_DIRNAME
     for value in (str(tmp_path / "other"), str(ready.home) + "/", ""):
         monkeypatch.setenv("HOME", value)
         assert ready.init() == 2 and pilot.main(["status"]) == 2

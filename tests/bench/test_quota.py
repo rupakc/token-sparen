@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from bench import budget as bd
 from bench import quota as qt
 from bench.streamjson import RateLimit
 
@@ -145,15 +146,11 @@ def test_account_journal_and_lock(tmp_path: Path) -> None:
         acct.record_reading(_r("weekly", 5.0, at=NOW + 3600), now=NOW)
     with pytest.raises(ValueError):
         acct.record_reading(_r("weekly", 150.0), now=NOW)
-    with acct.hold():
-        with pytest.raises(qt.AccountBusy):
-            with qt.Account(tmp_path / "acct").hold():
-                pass
 
 
 def test_default_account_dir_is_fixed(tmp_path: Path) -> None:
-    assert qt.default_account_dir({"TOKEN_SPAREN_BENCH_STATE": str(tmp_path)}) == tmp_path
-    assert qt.default_account_dir({}).name == ".token-sparen-bench"
+    assert bd.default_account_dir({"TOKEN_SPAREN_BENCH_STATE": str(tmp_path)}) == tmp_path
+    assert bd.default_account_dir({}).name == ".token-sparen-bench"
 
 
 def test_five_hour_waits_until_reset() -> None:

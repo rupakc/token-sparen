@@ -70,17 +70,16 @@ from bench.backends import (
     copy_state_out,
     release_image,
 )
+from bench.budget import AccountBusy, account_lock, default_account_dir
 from bench.classify import RunStatus
 from bench.freeze import FrozenPlugin, FrozenPluginChanged, verify
 from bench.ledger import Ledger, LedgerError, RunKey, sha256_text
 from bench.quota import (
     Account,
-    AccountBusy,
     QuotaPolicy,
     QuotaReading,
     Unit,
     decide,
-    default_account_dir,
     reading_from_rate_limit,
     reading_record,
     window_bounds,
@@ -646,9 +645,10 @@ def run_campaign(
     failure stops the campaign."""
     require_benchmark_host(backend)
     _private_dir(workspace)
-    acct = Account(default_account_dir() if account is None else account)
+    root = default_account_dir() if account is None else account
+    acct = Account(root)
     try:
-        hold = acct.hold()
+        hold = account_lock(root)
         hold.__enter__()
     except AccountBusy as exc:
         raise SchedulerBusy(str(exc)) from exc

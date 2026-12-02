@@ -9,10 +9,9 @@ five-hour reading >= 85 % or a rejected five-hour limit waits until its ``resets
 ``--wait``, else exit 4); at most ``max_runs_per_window`` runs start per five-hour window.
 
 **Account scope** (fix round 1, ruling I1): the window's run count, the owner's readings and
-the stream's readings live in one journal under a fixed bench state directory
-(`default_account_dir`: ``$TOKEN_SPAREN_BENCH_STATE`` or ``~/.token-sparen-bench``), shared by
-every ledger, stage, campaign and workspace; `Account.hold` is the exclusive account lock a
-scheduler holds for its whole life (a second scheduler refuses to start).
+the stream's readings live in one journal under a fixed bench state directory, shared by
+every ledger, stage, campaign and workspace. (The account lock moved to ``bench.budget``
+with D7; this module keeps only the journal and the projection math.)
 
 **Readings**: the owner's (an operator command after reading ``/usage``) are authoritative.
 Stream ``rate_limit_event``s carry a percentage only once Task 13 has calibrated
@@ -32,21 +31,18 @@ before can still pass 60 % by that difference (disclosed in the method).
 
 from __future__ import annotations
 
-import contextlib
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast, get_args
 
 from bench.ledger import _write_line, read_jsonl
 from bench.streamjson import RateLimit
-from token_sparen.store.jsonstore import StoreBusy, locked
+from token_sparen.store.jsonstore import locked
 
 FIVE_HOURS_S = 5 * 3600.0
 FUTURE_SKEW_S = 300.0
-ACCOUNT_ENV = "TOKEN_SPAREN_BENCH_STATE"
-ACCOUNT_DIRNAME = ".token-sparen-bench"
 JOURNAL = "quota.jsonl"
 Source = Literal["stream", "owner"]
 Kind = Literal["five_hour", "weekly", "unknown"]
@@ -131,19 +127,8 @@ def reading_from_record(rec: Mapping[str, Any]) -> QuotaReading | None:
 # --- the account journal ----------------------------------------------------------------------
 
 
-class AccountBusy(RuntimeError):
-    """Another scheduler holds the account lock."""
-
-
-def default_account_dir(environ: Mapping[str, str] | None = None) -> Path:
-    env = os.environ if environ is None else environ
-    override = env.get(ACCOUNT_ENV)
-    return Path(override) if override else Path.home() / ACCOUNT_DIRNAME
-
-
 class Account:
-    """The account-wide quota journal ``<root>/quota.jsonl`` (readings and run starts) and the
-    account lock ``<root>/account.lock``."""
+    """The account-wide quota journal ``<root>/quota.jsonl`` (readings and run starts)."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -176,22 +161,6 @@ class Account:
         if r.utilization_pct is not None and not 0.0 <= r.utilization_pct <= 100.0:
             raise ValueError("utilization must be a percentage between 0 and 100")
         self._append(reading_record(r))
-
-    @contextlib.contextmanager
-    def hold(self) -> Iterator[None]:
-        """The exclusive account lock for a scheduler's lifetime (`AccountBusy` if held)."""
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            cm = locked(self.root / "account", timeout=0)
-            cm.__enter__()
-        except StoreBusy as exc:
-            raise AccountBusy(
-                f"another scheduler holds the bench account lock in {self.root}"
-            ) from exc
-        try:
-            yield
-        finally:
-            cm.__exit__(None, None, None)
 
 
 # --- the decision -----------------------------------------------------------------------------

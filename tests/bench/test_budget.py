@@ -1666,3 +1666,24 @@ def test_imports_stay_small() -> None:
     code = f"import sys, bench.budget\nprint([m for m in {banned!r} if m in sys.modules])"
     proc = _python(code)
     assert proc.stdout.strip() == "[]", proc.stderr
+
+
+# --- account lock + constants moved from quota.py (D7 scheduler-core, Task 1) ---------------
+
+
+def test_account_lock_is_exclusive(tmp_path: Path) -> None:
+    root = tmp_path / "acct"
+    with bd.account_lock(root):
+        with pytest.raises(bd.AccountBusy):
+            with bd.account_lock(root):
+                pass
+    # released: it can be taken again
+    with bd.account_lock(root):
+        pass
+
+
+def test_default_account_dir_prefers_env_else_home() -> None:
+    from pathlib import Path as _P
+
+    assert bd.default_account_dir({"TOKEN_SPAREN_BENCH_STATE": "/tmp/x"}) == _P("/tmp/x")
+    assert bd.default_account_dir({}).name == ".token-sparen-bench"
