@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -35,9 +36,10 @@ def _cp(out: str = "", rc_: int = 0) -> subprocess.CompletedProcess[str]:
 
 
 def _runner(*, containers: str = "", sticky: bool = False, ps_rc: int = 0) -> Any:
-    state = {"ids": containers}
+    state: dict[str, Any] = {"ids": containers, "calls": []}
 
     def run(argv: list[str], env: Any, timeout: float | None) -> subprocess.CompletedProcess[str]:
+        state["calls"].append((list(argv), dict(env)))
         if argv[1] == "context":
             return _cp("unix:///var/run/docker.sock\n")
         if argv[1] == "info":
@@ -48,6 +50,7 @@ def _runner(*, containers: str = "", sticky: bool = False, ps_rc: int = 0) -> An
             state["ids"] = ""
         return _cp("")
 
+    run.state = state  # type: ignore[attr-defined]
     return run
 
 
@@ -166,3 +169,14 @@ def test_recover_a_crash_after_a_key_leak_stop_reuses_the_stop(
     assert state.runs[run_id].closed
     assert state.runs[run_id].stops["key_leak"] == first_stop  # no second stop for the same reason
     assert bd.fingerprint(state.salt, KEY) in state.retired
+
+
+def test_recover_gives_docker_a_resolvable_client_env(tmp_path: Path, ok_host: None) -> None:
+    # regression: the container-confirmation docker calls must carry PATH (and the client env),
+    # not an empty env, or `docker` is unfound on a real host and recovery wrongly refuses
+    budget, run_id, ws = _open_run(tmp_path, reserve=5000)
+    runner = _runner()
+    rc.recover_open_run(budget, run_id, key=KEY, workspace=ws, runner=runner)
+    docker_ops = [(argv, env) for argv, env in runner.state["calls"] if argv[1] in ("ps", "rm")]
+    assert docker_ops, "recovery ran no container-confirmation docker call"
+    assert all("PATH" in env or not os.environ.get("PATH") for _argv, env in docker_ops)

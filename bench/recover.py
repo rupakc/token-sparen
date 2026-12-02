@@ -15,9 +15,10 @@ cannot be confirmed gone. The host check runs first (D1 line 174)."""
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
-from bench.backends import Runner, host_check
+from bench.backends import CLIENT_ENV_KEYS, Runner, host_check
 from bench.budget import Budget, fingerprint
 from bench.leak import leak_stop, quarantine, scan_for_key
 from bench.proxy_factory import close_run, settle_open_full, write_run_stop
@@ -27,17 +28,25 @@ class RecoveryRefused(Exception):
     """The open run cannot be recovered with what was given; nothing was written."""
 
 
+def _docker_env() -> dict[str, str]:
+    """The explicit docker-client environment (same `CLIENT_ENV_KEYS` subset the backend uses):
+    `PATH` so the CLI resolves, plus `DOCKER_HOST`/`DOCKER_CONTEXT`/… so it reaches the right
+    daemon. An empty env would leave ``docker`` unfound and refuse every recovery on a real host."""
+    return {k: os.environ[k] for k in CLIENT_ENV_KEYS if k in os.environ}
+
+
 def _confirm_container_gone(runner: Runner, key_id: str) -> None:
     """Remove any leftover container of this run's key and confirm none remains (else refuse,
     having written nothing to the journal)."""
     label = f"label=tsb.key={key_id}"
-    listed = runner(["docker", "ps", "-aq", "--filter", label], {}, 300.0)
+    env = _docker_env()
+    listed = runner(["docker", "ps", "-aq", "--filter", label], env, 300.0)
     ids = [line for line in listed.stdout.split() if line]
     if listed.returncode != 0:
         raise RecoveryRefused(f"docker ps failed ({listed.returncode}); not recovering")
     if ids:
-        runner(["docker", "rm", "-f", *ids], {}, 300.0)
-    left = runner(["docker", "ps", "-aq", "--filter", label], {}, 300.0)
+        runner(["docker", "rm", "-f", *ids], env, 300.0)
+    left = runner(["docker", "ps", "-aq", "--filter", label], env, 300.0)
     if left.returncode != 0 or [line for line in left.stdout.split() if line]:
         raise RecoveryRefused(f"a container of {key_id!r} could not be confirmed gone")
 

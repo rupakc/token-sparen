@@ -1111,7 +1111,7 @@ def test_entry_proxy_requires_a_secret(tmp_path: Path) -> None:
 # --- E4 proxy run (Task 5): teardown, leak scan on the real key, hand-over -----------------
 
 PROXY_KEY = "sk-ant-api" + "A1b2C3d4" * 4  # synthetic, never a real credential
-SALT = "p" * 64
+SALT = "p" * 64  # a dummy host salt where the budget salt is not needed
 REHEARSAL = "a" * 64  # a rehearsal id is a 64-hex sha
 DEAD_UPSTREAM = px.Upstream(host="127.0.0.1", port=1, tls=False)  # no request ever reaches it
 _pn = 0
@@ -1140,8 +1140,8 @@ def _proxy_journal(
     def put(rec: dict[str, Any]) -> None:
         budget.write(lambda _s, rec=rec: rec)  # type: ignore[misc]
 
-    put({"kind": "init", "budget_id": bid, "campaign": "m5", "workspace": "/w",
-         "workspace_sha256": sha("/w")})  # fmt: skip
+    put({"kind": "init", "budget_id": bid, "campaign": "m5", "workspace": str(tmp_path),
+         "workspace_sha256": sha(str(tmp_path))})  # fmt: skip
     put({"kind": "authorise", "budget_id": bid, "scope": scope, "cap": cap, "r": r,
          "provider_limit": max(cap, 10**18), "price_date": "2026-11-30",
          "price_sha256": sha("p"), "policy_sha256": sha("q"),
@@ -1160,7 +1160,7 @@ def _proxy_policy() -> pp.Policy:
 def _proxy_factory(tmp_path: Path, **kw: Any) -> tuple[pf.ProxyFactory, bd.Budget, str]:
     budget, bid = _proxy_journal(tmp_path, **kw)
     factory = pf.ProxyFactory(
-        PROXY_KEY, budget, bid, "smoke-screening", _proxy_policy(), SALT,
+        PROXY_KEY, budget, bid, "smoke-screening", _proxy_policy(), budget.view().salt,
         workspace=tmp_path, rehearsal_id=REHEARSAL, upstream=DEAD_UPSTREAM,
     )  # fmt: skip
     return factory, budget, bid
@@ -1254,10 +1254,10 @@ def test_proxy_planted_key_quarantines_then_stops_then_closes(
     assert out.status == ("infra_fail", "leak")
     run_id = out.proxy.run_id  # type: ignore[union-attr]
     # the leak stop carries the fingerprint and the run is closed AFTER it (run_close is last)
-    assert _stops(out)["key_leak"] == bd.fingerprint(SALT, PROXY_KEY)
+    assert _stops(out)["key_leak"] == bd.fingerprint(budget.view().salt, PROXY_KEY)
     state = budget.view()
     assert "key_leak" in state.runs[run_id].stops and state.runs[run_id].closed
-    assert bd.fingerprint(SALT, PROXY_KEY) in state.retired  # key_leak retires durably
+    assert bd.fingerprint(budget.view().salt, PROXY_KEY) in state.retired  # retires
     # the outputs were quarantined: the planted file is gone, a marker remains
     assert not (req.run_dir / "leak.txt").exists()
     assert (req.run_dir / lk.QUARANTINE_MARKER).exists()
@@ -1294,8 +1294,8 @@ def test_proxy_unscanned_retires(
     finally:
         pass
     assert out.status == ("infra_fail", "leak")
-    assert _stops(out)["unscanned"] == bd.fingerprint(SALT, PROXY_KEY)
-    assert bd.fingerprint(SALT, PROXY_KEY) in budget.view().retired
+    assert _stops(out)["unscanned"] == bd.fingerprint(budget.view().salt, PROXY_KEY)
+    assert bd.fingerprint(budget.view().salt, PROXY_KEY) in budget.view().retired
 
 
 def test_proxy_run_token_in_output_is_not_a_leak(tmp_path: Path, ok_host: None) -> None:
