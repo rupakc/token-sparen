@@ -2057,3 +2057,18 @@ and the two new issues they found.
   four other TLS vars) is set — constructor plus a `_connect` re-check. Plan, spec D4 and the
   key-secrecy test were corrected. 2b is not yet wired into the E4 backend (later proxy parts) and
   nothing uses it; v1.0 still needs the owner (signing, approvals, the multi-day benchmark).
+- 2026-12-02 E4 budget CLI (D5 owner verbs) implemented in `bench/budget_cli.py`, wired into
+  `bench/cli.py`'s `build_parser`: `budget init | authorise | status | end-campaign | clear-stop`,
+  each a thin handler over the already-validated `bench.budget` journal engine (the CLI adds only
+  the identity refusal, the new/ready/broken state machine, the price-date window, the price-table
+  and policy hashes, the `W/budget.json` + `workspace.json` binding, and `end-campaign`'s account
+  lock). Built test-first (`tests/bench/test_budget_cli.py`). Judgment calls: (a) `price_sha256` is
+  a canonical sha256 of `streamjson.PRICE_TABLE` (id + per-model entries) since no price-table hash
+  existed; (b) the policy-stage check (spec l.383) relies on `proxy_policy.load_policy(path, stage)`
+  refusing a stage absent from the policy — the committed `bench/data/proxy_policy.toml` still has
+  NO `screening`/`confirmation` sections (added after the R1 rehearsal), so a real `authorise`
+  cannot succeed yet; tests point `_policy_path` at a stage-bearing policy. **Deferred (later
+  parts, not drift):** `budget reconcile` (D9), `budget recover`/`--without-key`/`--lost-workspace`,
+  `smoke`, `proxy rehearse`, the run-path wiring (cmd_run opening a Budget + ProxyFactory,
+  run_open/reserve/settle/run_close, budget-gating), the `stage_fixed` writer, and the
+  `--key-file`/D2 startup identity checks. `bench/`-only; the plugin hash is unchanged.

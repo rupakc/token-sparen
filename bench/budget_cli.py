@@ -149,6 +149,17 @@ def _budget_id(state: State, campaign: str) -> str:
     raise CliError(f"no campaign {campaign!r} in the budget journal")
 
 
+def _bound_budget_id(state: State, ws: cli.Workspace, campaign: str) -> str:
+    """The budget id of ``campaign``, refusing unless the ``--out`` workspace is the one bound to
+    it (spec l.496: one campaign per workspace). Guards a control verb aimed at a campaign whose
+    own workspace is not this one."""
+    bid = _budget_id(state, campaign)
+    bound = _campaign_for_workspace(state, ws)
+    if bound is None or bound.budget_id != bid:
+        raise CliError(f"this workspace (--out) is not bound to campaign {campaign!r}")
+    return bid
+
+
 # --- amounts ------------------------------------------------------------------------------------
 
 
@@ -256,10 +267,18 @@ def cmd_budget_init(args: argparse.Namespace) -> int:
     assert campaign_rec is not None
     binding = {"host_id": state.host_id, "budget_id": campaign_rec.budget_id, "campaign": campaign}
     path = ws.root / "budget.json"
+    existing = _read_budget_json(ws)
     if wrote is not None:  # a fresh init always writes the binding
         cli._write_json(path, binding)
-    elif not path.is_file() and not campaign_rec.authorised:  # restore only before authorise
-        cli._write_json(path, binding)
+    elif existing is None:
+        # a missing binding is restored only before the first authorise (spec l.468); once the
+        # campaign is authorised the no-op leaves it for `budget recover`
+        if not campaign_rec.authorised:
+            cli._write_json(path, binding)
+    elif existing != binding:  # present but disagreeing is broken, not an interrupted init
+        raise CliError(
+            "this workspace's budget.json disagrees with the journal; run `budget recover`"
+        )
     print(f"budget init: campaign {campaign} is ready ({campaign_rec.budget_id[:12]})")
     return 0
 
@@ -300,7 +319,7 @@ def cmd_budget_authorise(args: argparse.Namespace) -> int:
     def build(state: State) -> dict[str, Any]:
         return {
             "kind": "authorise",
-            "budget_id": _budget_id(state, campaign),
+            "budget_id": _bound_budget_id(state, ws, campaign),
             "scope": scope,
             "cap": cap,
             "r": r,
@@ -373,7 +392,11 @@ def cmd_budget_end_campaign(args: argparse.Namespace) -> int:
     campaign, reason = args.campaign, args.reason
 
     def build(state: State) -> dict[str, Any]:
-        return {"kind": "campaign_end", "budget_id": _budget_id(state, campaign), "text": reason}
+        return {
+            "kind": "campaign_end",
+            "budget_id": _bound_budget_id(state, ws, campaign),
+            "text": reason,
+        }
 
     try:
         with account_lock(account):  # the account lock first (spec D1 l.171), then the journal
@@ -398,7 +421,7 @@ def cmd_budget_clear_stop(args: argparse.Namespace) -> int:
     def build(state: State) -> dict[str, Any]:
         return {
             "kind": "clear_stop",
-            "budget_id": _budget_id(state, campaign),
+            "budget_id": _bound_budget_id(state, ws, campaign),
             "stop_id": stop_id,
             "text": reason,
         }

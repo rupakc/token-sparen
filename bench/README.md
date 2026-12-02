@@ -27,6 +27,11 @@ or a real campaign (fixed by its first command) and holds one campaign.
 | `gate [--release-hash H] [--github-repo OWNER/NAME] [--evidence-repo P]` | release gate; advisory without server receipts |
 | `report --stage S [--publish --repo P]` | `e4.json`, `report.md`, figures; `--publish` copies them into the main checkout `P` |
 | `anchors publish` | a manual publication of the confirmation anchors (optional; the scheduler publishes its own heartbeats) |
+| `budget init --campaign ID` | create a campaign in the host journal and bind it (`<out>/budget.json`); a repeat for the same pair is a no-op that repairs a missing binding until the first `authorise` |
+| `budget authorise --campaign ID --scope SCOPE --usd CAP --run-cap-usd R --price-confirmed-on DATE --provider-limit-usd L --attest-global-inference --attest-no-priority-tier` | record a scope's caps, the live-pricing date (today or at most 7 days before) and the price-table/policy hashes; `SCOPE` is one of `smoke-screening`, `screening`, `smoke-confirmation`, `confirmation` |
+| `budget status` | per campaign: scopes (cap/spent/R), uncleared stops, whether a run is open, the ended flag; no secrets; works on a new or broken state with a warning |
+| `budget end-campaign --campaign ID --reason TEXT` | end a campaign for good (takes the account lock, then the journal; needs no open run) |
+| `budget clear-stop --campaign ID --stop ID --reason TEXT` | clear one stop (needs no open run; a retired key stays retired) |
 
 Exit codes of `run`: `0` complete, `3` weekly stop, `4` five-hour wait, `5` incomplete, `6`
 breaker, `7` auth, `8` token leak, `9` frozen plugin changed, `10` disk floor; `2` a refusal and
@@ -41,7 +46,8 @@ file (`--token-file` or `$TOKEN_SPAREN_BENCH_TOKEN_FILE`, mode 0600, owned by th
 link); `CLAUDE_CODE_OAUTH_TOKEN` in the environment is refused. Quota: the owner's readings
 (`quota set`) are authoritative until calibrated; the account state lives in
 `~/.token-sparen-bench` (or `$TOKEN_SPAREN_BENCH_STATE`) and is shared by every workspace; one
-scheduler per account.
+scheduler per account. The `budget` owner commands use the real state only: they take `<home>`
+from the password database and refuse a set `$TOKEN_SPAREN_BENCH_STATE` or a differing `$HOME`.
 
 Workspace pieces built during preparation: `toolchain/` (Claude Code binary at the pinned
 version, a Python, Node, the competitor tools; `toolchain/pins.json` with `claude_code` and

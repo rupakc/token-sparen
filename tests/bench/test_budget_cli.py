@@ -582,3 +582,62 @@ def test_clear_stop_refused_while_a_run_is_open(tmp_path: Path, home: Path) -> N
     assert Budget(account).view().open_run is not None
     assert _clear_stop(ws, stop_id) == 2
     assert not any(r["kind"] == "clear_stop" for r in _records(account))
+
+
+# --- Task 7: end-to-end owner setup -------------------------------------------------------------
+
+
+def test_owner_setup_sequence_init_authorise_status_end(
+    tmp_path: Path, home: Path, policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    account = _account(home)
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    assert _authorise(ws, scope="screening") == 0
+    capsys.readouterr()
+    assert cli.main(["budget", "status", "--out", str(ws)]) == 0
+    out = capsys.readouterr().out
+    assert "screening" in out and "active" in out
+    assert (
+        cli.main(
+            ["budget", "end-campaign", "--out", str(ws), "--campaign", "m5", "--reason", "done"]
+        )
+        == 0
+    )
+    kinds = [r["kind"] for r in _records(account)]
+    assert kinds == ["host", "init", "authorise", "campaign_end"]
+
+
+# --- drift-check fixes: workspace/campaign pairing and a disagreeing binding ---------------------
+
+
+def test_init_refuses_a_budget_json_that_disagrees_with_the_journal(
+    tmp_path: Path, home: Path
+) -> None:
+    account = _account(home)
+    ws = _wsdir(tmp_path)
+    assert _init(ws) == 0
+    binding_path = Path(os.path.realpath(ws)) / "budget.json"
+    doc = json.loads(binding_path.read_text("utf-8"))
+    doc["budget_id"] = "0" * 32  # a budget id the journal does not have
+    cli._write_json(binding_path, doc)
+    assert _init(ws) == 2  # broken (not an interrupted init): recover, never a silent "ready"
+    assert [r["kind"] for r in _records(account)] == ["host", "init"]
+
+
+def test_control_verbs_refuse_a_campaign_not_bound_to_this_workspace(
+    tmp_path: Path, home: Path, policy: Path
+) -> None:
+    account = _account(home)
+    ws1, ws2 = _ws(tmp_path, "one"), _ws(tmp_path, "two")
+    _seed_ready(account, ws1, campaign="m5")
+    _seed_ready(account, ws2, campaign="other")
+    # both campaigns are ready on the host, but each in its own workspace; ws1 is bound to m5
+    assert _authorise(ws1.root, campaign="other") == 2
+    assert _end_campaign(ws1, campaign="other") == 2
+    assert _clear_stop(ws1, new_id(), campaign="other") == 2
+    assert not any(
+        r["kind"] in ("authorise", "campaign_end", "clear_stop") for r in _records(account)
+    )
+    # the correct workspace/campaign pairing still authorises
+    assert _authorise(ws1.root, campaign="m5") == 0
