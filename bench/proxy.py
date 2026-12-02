@@ -720,12 +720,7 @@ class Proxy:
                 if ticket is not None:
                     with self._stats_lock:
                         self._requests += 1
-                        if model in self._models:
-                            pass
-                        elif len(self._models) >= _NAME_CAP:
-                            self._models_overflow = True
-                        else:
-                            self._models.add(model)
+                    self._record_model(model)
                     return self._relay_messages(conn, req, upstream, ticket, head, model)
                 return self._relay_count_tokens(conn, req, upstream, head)
             finally:
@@ -1019,6 +1014,16 @@ class Proxy:
                 self._obs_overflow = True
                 continue
             bucket.add(name)
+
+    def _record_model(self, model: str) -> None:
+        """Note a model the proxy forwarded (priced), bounded by `_NAME_CAP` like the betas."""
+        with self._stats_lock:
+            if model in self._models:
+                return
+            if len(self._models) >= _NAME_CAP:
+                self._models_overflow = True
+                return
+            self._models.add(model)
 
     def _record_betas(self, head: Head) -> None:
         names: list[str] = []

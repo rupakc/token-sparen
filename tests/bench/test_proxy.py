@@ -560,6 +560,19 @@ def test_report_lists_the_forwarded_model(harness_factory: Callable[..., Harness
     assert report.requests == 1
 
 
+def test_record_model_tracks_distinct_models_and_caps(
+    harness_factory: Callable[..., Harness],
+) -> None:
+    p = harness_factory(echo_known).proxy
+    p._record_model("m1")
+    p._record_model("m2")
+    p._record_model("m1")  # a repeat is a no-op
+    assert p._models == {"m1", "m2"} and not p._models_overflow
+    for i in range(px._NAME_CAP):  # past the cap -> overflow, the set stays bounded
+        p._record_model(f"x{i}")
+    assert p._models_overflow and len(p._models) == px._NAME_CAP
+
+
 def test_request_headers(harness_factory: Callable[..., Harness]) -> None:
     h = harness_factory(echo_known)
     c = h.client()

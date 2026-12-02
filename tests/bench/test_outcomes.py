@@ -89,6 +89,14 @@ def test_row3_provider_stop_ignored_when_s0_graded() -> None:
     assert _d6(OK, _report(stops=("provider",))) == (OK, None)
 
 
+def test_row3_overcharge_stop_without_cutoff_keeps_s0() -> None:
+    # an overcharge is NOT a "provider spending stop" (spec D6: stopped_budget vs stopped_billing):
+    # the request completed (that is how the overcharge was measured), so the run keeps its graded
+    # S0; the overcharge stop ends the campaign separately. Only an overcharge cut_off is billing.
+    assert _d6(OK, _report(stops=("overcharge",))) == (OK, None)
+    assert _d6(OK, _report(cut_off="overcharge")) == (("infra_fail", "billing"), "overcharge")
+
+
 # rows 4 and 5: a cap hit
 def test_row4_cap_hit_with_load_is_load() -> None:
     assert _d6(LOAD, _report(cap_hit=True)) == (LOAD, None)
