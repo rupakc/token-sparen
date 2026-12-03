@@ -2072,3 +2072,26 @@ and the two new issues they found.
   `smoke`, `proxy rehearse`, the run-path wiring (cmd_run opening a Budget + ProxyFactory,
   run_open/reserve/settle/run_close, budget-gating), the `stage_fixed` writer, and the
   `--key-file`/D2 startup identity checks. `bench/`-only; the plugin hash is unchanged.
+- 2026-12-03 E4 credential + startup checks (D2) implemented. Shared helpers moved into
+  `bench/credentials.py` (`KEY_PREFIX`, `CREDENTIAL_VARS`, `refuse_credential_env`,
+  `read_key(Path|None)`, `pwd_home`, `require_real_state`), imported by `pilot`, `preview` (the
+  constant only) and `budget_cli`. The real `run` now runs the write-nothing startup checks before
+  `open_workspace` writes `workspace.json`, in the D1 order host → credential-env (all three vars)
+  → identity (`require_real_state`) → `read_key(--key-file)`; `--key-file` replaces `--token-file`
+  (the `$TOKEN_SPAREN_BENCH_TOKEN_FILE` path fallback is dropped for E4; `read_token`/`TOKEN_FILE_ENV`
+  stay for the test contract). `_real_rig` takes the key and no longer injects it into the
+  container environ (strips all `CREDENTIAL_VARS`); the key is held for the deferred ProxyFactory
+  and is unused this part, so a real `run` still ends in `BackendError`. `preflight`/`grade` refuse
+  the credential env on their real branch only. `grade.LocalSwebench.env()` strips all three vars.
+  `report.scan_private` gains an "Anthropic API key pattern" hit (`_API`, `{8,}` like `_OAT`).
+  Plan `docs/plans/2026-12-02-e4-credential-startup.md` (3 cold-review rounds); drift-check clean
+  (one ordering fix applied: the credential/identity refusals precede the `--stage`/`--model`
+  arg checks); code-review high (6 findings: README + `_real_rig` strip-all-three + `re.ASCII`
+  no-op fixed; preflight/grade open-before-refuse and the staged unused `key`/discarded account
+  path left by design). **Deferred to the proxy-orchestration part (next):** the grade-time
+  real-key scan raising `LeakInPredictions` → exit 8 (D2 216-218; `scan_for_key(real_key)` catches
+  the key by value), `ProxyFactory`/`credential="proxy"` wiring, `ANTHROPIC_BASE_URL` in
+  `HARNESS_ENV`. **MUST also, in that part (code-review finding 1):** broaden the generic leak
+  `PATTERN`/`redact`/`needles` in `bench/leak.py` beyond `sk-ant-oat` to also recognise
+  `sk-ant-api`, and add `require_real_state` to `preflight`/`grade` once they take the account lock
+  (D1 l.158-160) — today they do not use the journal, so its absence is not drift.

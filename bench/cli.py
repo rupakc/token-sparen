@@ -67,6 +67,7 @@ from bench.backends import BackendError, DockerBackend, FakeBackend, ImageBacken
 from bench.backends import RunRequest as _RunRequest
 from bench.budget import default_account_dir
 from bench.credentials import (
+    CREDENTIAL_VARS,
     EXIT_USAGE,
     TOKEN_FILE_ENV,
     CliError,
@@ -694,8 +695,9 @@ def _real_rig(ws: Workspace, key: str) -> Rig:
         raise CliError("toolchain pins.json lacks the pinned claude_code version")
     # the real key (``key``) never reaches the container environ; it is held for the deferred
     # ProxyFactory (the proxy-orchestration part). Until then the backend has no credential, so a
-    # real run still raises BackendError. ``key`` is intentionally unused in this part.
-    environ = {k: v for k, v in os.environ.items() if k != TOKEN_ENV}
+    # real run still raises BackendError. ``key`` is intentionally unused in this part. Strip all
+    # three credential variables (not only the OAuth one) as defense in depth, matching the grader.
+    environ = {k: v for k, v in os.environ.items() if k not in CREDENTIAL_VARS}
     backend = DockerBackend(ws.root / "toolchain", ws.root / "templates", environ=environ)
     try:
         rows = load_dataset_rows(ws.root)
@@ -1461,13 +1463,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not dry:
         # the write-nothing startup checks (D1 l.125-130), all before open_workspace writes
         # workspace.json: host, then the credential environment, the state identity, and the key.
+        # The security refusals come first, ahead of the argument-shape checks, so a stray
+        # credential variable is always caught before a missing --stage/--model.
         _require_benchmark_host()
+        refuse_credential_env(os.environ)
+        require_real_state(os.environ)  # identity guard (same dir ws.account already resolves to)
         if not args.stage:
             raise CliError("--stage is required (the whole pipeline runs only with --dry-run)")
         if not args.model:
             raise CliError("--model is required: the resolved model id the stage pins")
-        refuse_credential_env(os.environ)
-        require_real_state(os.environ)  # identity guard (same dir ws.account already resolves to)
         key = read_key(args.key_file)
     ws = open_workspace(args, dry_run=dry)
     ws.bind_campaign(args.campaign)

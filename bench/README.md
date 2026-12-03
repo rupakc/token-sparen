@@ -41,11 +41,12 @@ breaker, `7` auth, `8` token leak, `9` frozen plugin changed, `10` disk floor; `
 
 macOS or Linux only (real workspaces are refused on Windows before anything is written). Real
 `run`, `grade`, `preflight` and `gate` run only from the workspace's pinned harness clone at its
-recorded commit with no uncommitted change; owner commits go to the main checkout. Credentials: one dedicated OAuth token in a private
-file (`--token-file` or `$TOKEN_SPAREN_BENCH_TOKEN_FILE`, mode 0600, owned by the user, not a
-link); `CLAUDE_CODE_OAUTH_TOKEN` in the environment is refused. Quota: the owner's readings
-(`quota set`) are authoritative until calibrated; the account state lives in
-`~/.token-sparen-bench` (or `$TOKEN_SPAREN_BENCH_STATE`) and is shared by every workspace; one
+recorded commit with no uncommitted change; owner commits go to the main checkout. Credentials: one dedicated Anthropic API key in a private
+file (`--key-file`, mode 0600, owned by the user, not a link); `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` in the environment are refused. State: the
+account state lives in `~/.token-sparen-bench` (a set `$TOKEN_SPAREN_BENCH_STATE` or a `$HOME`
+differing from the owner's home is refused for a real `run` and the `budget` commands, and is for
+dry runs only) and is shared by every workspace; one
 scheduler per account. The `budget` owner commands use the real state only: they take `<home>`
 from the password database and refuse a set `$TOKEN_SPAREN_BENCH_STATE` or a differing `$HOME`.
 
