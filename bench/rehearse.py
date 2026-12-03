@@ -18,14 +18,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import stat
+import string
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from bench import budget as bd
+from bench import pilot_verdict
 from bench.backends import DockerBackend, Runner, RunOutcome, RunRequest
+from bench.credentials import KEY_PREFIX
+from bench.leak import scan_for_key
+from bench.proxy import ProxyReport
 from bench.recover import recover_open_run
 from bench.rehearse_fake import FakeUpstream
 
@@ -223,3 +229,51 @@ def run_child(
         return ChildResult(None, recovered, upstream.saw_key(key))
     outcome = backend.run(req)
     return ChildResult(outcome, recovered, upstream.saw_key(key))
+
+
+# --- the parent's fake key and the check-mode checks (D9 1019-1029) -----------------------------
+
+KEY_SOURCE = "ANTHROPIC_API_KEY"  # check 1: Claude Code's init record must name this source
+
+
+def random_fake_key() -> str:
+    """A random, ``sk-ant-api``-shaped fake key for one rehearsal state (spec 981). Held only in
+    the parent's memory and passed to children over a pipe; never written, logged or reprd."""
+    body = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(40))
+    return KEY_PREFIX + body
+
+
+def check_api_key_source(run_dir: Path) -> tuple[bool, str]:
+    """Check 1 (spec 1021): Claude Code's init record gives ``apiKeySource`` as
+    ``ANTHROPIC_API_KEY`` (the scrub is off and the key came through the proxy env)."""
+    try:
+        source = pilot_verdict.api_key_source(run_dir)
+    except pilot_verdict.UnreadableOutput as exc:
+        return False, f"stream.jsonl unreadable: {exc}"
+    ok = source == KEY_SOURCE
+    return ok, "" if ok else f"apiKeySource is {source!r}, not {KEY_SOURCE!r}"
+
+
+def check_no_disallowed_tools(report: ProxyReport) -> tuple[bool, str]:
+    """Check 4 (spec 1026): the proxy served requests and refused none, so no WebSearch or other
+    disallowed tool was offered (the proxy refuses any tool type not in the policy, D3/D8)."""
+    if report.requests <= 0:
+        return False, "no request reached the proxy"
+    if report.refusals:
+        return False, f"the proxy refused request parts: {sorted(report.refusals)}"
+    return True, ""
+
+
+def check_key_absent_from_outputs(
+    run_dir: Path, key: str, *, upstream_saw_key: bool
+) -> tuple[bool, str]:
+    """Check 5 (spec 1028-1029): the planted fake key is in no output (and every output was
+    scanned), but the fake upstream did receive it."""
+    scan = scan_for_key([run_dir], key)
+    if scan.hits:
+        return False, "the key or a credential leak was found in the outputs"
+    if scan.unscanned:
+        return False, "an output could not be scanned (fail closed)"
+    if not upstream_saw_key:
+        return False, "the fake upstream never received the key"
+    return True, ""

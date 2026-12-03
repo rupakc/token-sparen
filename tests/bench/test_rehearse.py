@@ -140,3 +140,58 @@ def test_rehearsal_budget_is_isolated_per_call(tmp_path: Path) -> None:
         max_reservation=10**11,
     )
     assert id1 != id2  # a fresh random budget id per call (fresh state per arm)
+
+
+# --- the parent's fake key and the check-mode checks (spec 1019-1029) ---------------------------
+
+import json  # noqa: E402
+
+from bench.proxy import ProxyReport  # noqa: E402
+
+CHECK_KEY = "sk-ant-api" + "A1b2C3d4" * 4
+
+
+def _report(*, requests: int = 1, refusals: dict[str, int] | None = None) -> ProxyReport:
+    return ProxyReport(
+        run_id="r", known=0, estimated=0, cap_hit=False, cut_off=None, stops=(),
+        requests=requests, successes=requests, last_failure=None, refusals=refusals or {},
+        probes=0, charges={}, betas=frozenset(), betas_overflow=False, observed=None,
+    )  # fmt: skip
+
+
+def test_random_fake_key_is_api_shaped_and_random() -> None:
+    import re
+
+    k1, k2 = rehearse.random_fake_key(), rehearse.random_fake_key()
+    assert k1.startswith("sk-ant-api") and k1 != k2
+    assert re.fullmatch(r"sk-ant-api[A-Za-z0-9_-]+", k1)
+
+
+def test_check_api_key_source(tmp_path: Path) -> None:
+    rd = tmp_path / "run"
+    rd.mkdir()
+    init = {"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}
+    (rd / "stream.jsonl").write_text(json.dumps(init) + "\n", encoding="utf-8")
+    assert rehearse.check_api_key_source(rd)[0]
+    init["apiKeySource"] = "none"
+    (rd / "stream.jsonl").write_text(json.dumps(init) + "\n", encoding="utf-8")
+    ok, reason = rehearse.check_api_key_source(rd)
+    assert not ok and "none" in reason
+
+
+def test_check_no_disallowed_tools() -> None:
+    assert rehearse.check_no_disallowed_tools(_report())[0]
+    assert not rehearse.check_no_disallowed_tools(_report(requests=0))[0]  # nothing forwarded
+    assert not rehearse.check_no_disallowed_tools(_report(refusals={"tool": 1}))[0]  # a refusal
+
+
+def test_check_key_absent_from_outputs(tmp_path: Path) -> None:
+    rd = tmp_path / "run"
+    rd.mkdir()
+    (rd / "out.txt").write_text("a clean output", encoding="utf-8")
+    assert rehearse.check_key_absent_from_outputs(rd, CHECK_KEY, upstream_saw_key=True)[0]
+    # the upstream must have received it
+    assert not rehearse.check_key_absent_from_outputs(rd, CHECK_KEY, upstream_saw_key=False)[0]
+    # a leaked key in an output fails
+    (rd / "leak.txt").write_text("see " + CHECK_KEY, encoding="utf-8")
+    assert not rehearse.check_key_absent_from_outputs(rd, CHECK_KEY, upstream_saw_key=True)[0]
