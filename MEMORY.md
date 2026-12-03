@@ -2095,3 +2095,22 @@ and the two new issues they found.
   `PATTERN`/`redact`/`needles` in `bench/leak.py` beyond `sk-ant-oat` to also recognise
   `sk-ant-api`, and add `require_real_state` to `preflight`/`grade` once they take the account lock
   (D1 l.158-160) — today they do not use the journal, so its absence is not drift.
+- 2026-12-03 E4 R1 rehearsal (D9, the CI-verifiable toolkit) implemented in `bench/rehearse.py` +
+  `bench/rehearse_fake.py`, wired as the `proxy rehearse` command. The rehearsal id (sha256 over a
+  sorted labeled manifest of the D9-937 bench sources + rehearse code + toolchain/template/stage/
+  plugin-hash; `scheduler.py` represented by its RunSettings values, not hashed whole, so an
+  unrelated edit cannot end a stage per D5); `rehearsal_budget` (per-arm temp journal, rehearsal
+  scope R=M cap=20*M); `run_child` (recover-if-open + one proxied run; recover_only for check 6);
+  `random_fake_key` (sk-ant-api-shaped, memory-only); the check-mode checks 1 (apiKeySource via
+  `pilot_verdict.api_key_source`), 4 (ProxyReport.refusals empty => no disallowed tool offered), 5
+  (`scan_for_key`: key_hit/unscanned/hits, upstream saw the key); `run_check_mode`/`run_record_mode`
+  write the per-arm/observed files (0700 dirs, atomic); `purge_rehearsal_containers`; the
+  `rehearse_fake` loopback fake Messages API + a deterministic script (first turn non-terminal).
+  Plan `docs/plans/2026-12-03-e4-rehearsal.md` (2 cold-review rounds). Drift-check clean vs D9 (no
+  blocker/major). Code-review high: 4 fixed (script turn order, accurate check-5 reason, stage/arm
+  traversal validation, 0700 dir tree), 1 deferred (incremental SSE for check 3 is the owner-host
+  layer). **Owner-host boundary (NOT shipped; `_rehearse_all` refuses clearly):** the per-arm run
+  loop with the real RunRequest, child SUBPROCESS + stdin key-pipe + spawn, the images+30GB disk
+  pre-check, and checks 2 (host.docker.internal), 3 (real multi-turn streaming) and 6 (SIGKILL
+  recovery) — these need Docker + a prepared workspace. So `proxy rehearse` is code-complete to the
+  CI boundary; the real rehearsal run is owner-host (like the paid run).

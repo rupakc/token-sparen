@@ -1,0 +1,248 @@
+# E4 Projection: cost + pace replaces the Max quota (D7) Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans (native) or
+> superpowers:subagent-driven-development. Steps use checkbox (`- [ ]`) syntax.
+
+**Goal:** Rework `power` and `calibrate` so the confirmation feasibility projection is cost- and
+pace-based (the new budget + 4-per-5h pace), not the removed Max weekly quota, and then delete
+`bench/quota.py`. After this, `power` decides `underpowered`/`powered` from the screening-scope cost
+projection and the confirmation pace, refuses to record a plan whose `projection + R + M` exceeds the
+cap, and writes a `power-history.jsonl` chain; `calibrate` stores only disk values and
+`screening_last_end`.
+
+**Architecture:** The scheduler-pace part (D7) already removed the per-run Max-quota decision and
+moved the account lock out of `quota.py`; `quota.py` survived only because `cmd_calibrate` and
+`stages.py` still import `QuotaPolicy`/`per_run_weekly_pct`/`Account`. This part removes those last
+uses: replace `stages.QuotaProjection` (weekly-%-based) with a cost projection, move the one constant
+`stages` needs (`WEEKLY_STOP_PCT` → gone; the 6-week horizon stays as `WEEKS`), rewrite
+`cmd_calibrate` to store only disk + `screening_last_end`, and extend `power` to compute the cost
+projection and the pace feasibility. Then delete `bench/quota.py` and `tests/bench/test_quota.py`.
+
+**Spec:** `docs/plans/2026-11-30-e4-credential-proxy.md` — **D7** (lines 785–888), especially 793
+(calibrate stores disk only), 794 (the `projection + R + M <= cap` fit test; 6 weeks of planned runs
+at the confirmation pace; too-expensive-for-cap cannot record), 831–839 (the projection formula from
+the screening-scope journal), 881–888 (`power` is a result; `power-history.jsonl` + sha256 chain;
+`e4.json` power-run count).
+
+## Scope and deferrals
+
+**In scope:** rewrite `stages`' confirmation projection to cost+pace; rewrite `cmd_calibrate`;
+extend `power`/`power_step` to compute the projection from the screening-scope budget journal (real)
+or a journal-free input (dry), apply the `projection + R + M <= cap` refuse-to-record rule and the
+6-week pace feasibility, and write `power-history.jsonl` with the sha256 chain + the power-run count
+into `e4.json`; delete `bench/quota.py` and `tests/bench/test_quota.py`; drop the now-dead
+`quota`-record comments in `ledger.py`/`budget.py`.
+
+**Deferred / out of scope:** the run-path budget wiring, `proxy rehearse`, `smoke`, `stage_fixed`
+(their own parts). This part touches only the **projection** (`power`/`calibrate`/`stages`) and the
+`quota.py` deletion; it does not open a Budget for a real run. Where `power` needs the screening-scope
+spend, it reads an already-written journal via `Budget.view()` **read-only** (no new records).
+
+## Global constraints
+
+- Python ≥ 3.11, stdlib only. Every task ends green on `pytest <touched>`, `mypy --strict
+  token_sparen bench`, `ruff check .`, `ruff format --check .` (repo-wide), `check_denylist`.
+- The sizing statistics (`power.plan`, `required_size`, `power`) **do not change** (spec 794). Only
+  the feasibility/cost gate and what `calibrate` stores change.
+- The dry pipeline (`_dry_pipeline` → `power_step`) must keep working with **no budget journal**: in
+  dry mode the per-task charge comes from a scripted/calibration value, not `Budget.view()`. A real
+  `power` reads the screening-scope journal.
+- `power` is idempotent and a **result, not an input** (spec 881–888): the same inputs rewrite
+  `power.json` and append to `power-history.jsonl` only when the result changed; the plan carries the
+  history's sha256 and `e4.json` carries the count of `power` runs.
+- Commits end with the `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>` trailer.
+
+## Review focus
+
+- **A confirmation plan whose `projection + R + M` exceeds the scope cap** → `power` refuses to
+  record it (not merely `underpowered`); the owner must raise the cap and re-run `power`. (Task 3.)
+- **A plan that fits the cap but needs more than 6 weeks of runs at the 4-per-5h pace** →
+  `underpowered` (but still recordable/runnable). (Task 3.)
+- **`power` in the dry pipeline with no budget journal** → uses the scripted per-task charge and
+  still produces a verdict; never raises `JournalMissing`. (Task 3.)
+- **`power` run twice with identical inputs** → `power-history.jsonl` does not grow a duplicate; the
+  sha256 chain and the `e4.json` count stay consistent. (Task 4.)
+- **Optional arms** join the plan only if pace, cost and disk still fit (spec 794). (Task 2/3.)
+
+---
+
+### Task 1: Replace `stages.QuotaProjection` with a cost projection; drop the quota constant
+
+**Files:** Modify `bench/stages.py` — remove `from bench.quota import QuotaPolicy` (`:35`) and
+`WEEKLY_STOP_PCT` (`:92`); replace `QuotaProjection` (`:131-153`, weekly-%) with a `CostProjection`
+carrying the confirmation-pace feasibility. Keep `WEEKS = 6` and `_EPS`. Test: `tests/bench/test_stages.py`.
+
+**Interfaces — produces** in `bench/stages.py`:
+- `FIVE_HOURS_S = 18000.0` and `RUN_CAP = 4` are already in `bench/scheduler.py`/`bench/anchors.py`;
+  import the pace horizon from there rather than redefining (consume `scheduler.FIVE_HOURS_S`,
+  `anchors.RUN_CAP`) to keep one source of truth.
+- `@dataclass(frozen=True) class CostProjection` with fields `charge_per_task_micro: int`,
+  `model_factor: float`, and method `micros(tasks: int) -> int` returning
+  `ceil(charge_per_task_micro * model_factor * 1.5 * tasks)` (spec 836: charge × model factor × 1.5
+  × planned tasks; integer micro-USD, `ROUND_CEILING`).
+- `def weeks_at_pace(runs: int) -> float` (module function): `runs / (RUN_CAP * windows_per_week)`
+  where `windows_per_week = 7*24*3600 / FIVE_HOURS_S`; retries excluded (spec 794). The 6-week test
+  is `weeks_at_pace(runs) <= WEEKS + _EPS`.
+- `StageSpec.runs` unchanged. The `ConfirmationPlan` type keeps its arms/seeds/tasks; its projection
+  field changes from `QuotaProjection` to `CostProjection` (see Task 2 for the construction site).
+
+- [ ] **Step 1:** write tests — `CostProjection(charge_per_task_micro=1000, model_factor=2.0).micros(10)
+  == ceil(1000*2*1.5*10) == 30000`; `weeks_at_pace` for a run count that is exactly 6 weeks of
+  4-per-5h returns `<= 6 + eps` and one more run exceeds it.
+- [ ] **Step 2–4:** fail → implement → verify; `mypy`/`ruff`/format.
+- [ ] **Step 5: Commit** — `refactor(bench): cost projection replaces the weekly-quota projection in stages (D7)`.
+
+---
+
+### Task 2: `cmd_calibrate` stores only disk values and `screening_last_end`
+
+**Files:** Modify `bench/cli.py` — `cmd_calibrate` (`:1404-1444`) drops the quota block
+(`Account`/`QuotaPolicy`/`per_run_weekly_pct`/`FIVE_HOURS_S`/`runs`/`retry`) and the `"quota"` key of
+`calibration.json`; `_calibration` (`:?`, the reader) returns only the disk projection (and whatever
+`power` now needs). Remove the `from bench.quota import (...)` block (`:97-102`). Test:
+`tests/bench/test_bench_cli.py` (the calibrate/dry-pipeline tests) and `tests/bench/test_stages.py`.
+
+**Interfaces — consumes** `stages.DiskProjection`. **Produces:**
+- `calibration.json` doc = `{"disk": {...}, "at": ..., "screening_last_end": ...}` (no `"quota"`
+  key). The `--pct-per-run`, `--runs-per-week`, `--retry-rate` CLI args are **removed** from the
+  `calibrate` subparser (spec 793: calibrate no longer projects weekly use).
+- `_calibration(ws)` returns `DiskProjection` alone (today it returns `(quota, disk)`); every caller
+  (`power_step`, the confirmation-plan builder at `:1089`) updates to the new return and gets the
+  cost projection from `power`'s own journal read (Task 3), not from calibration.
+- The per-task **charge** input for a **dry** run (no journal): a fixed scripted constant in the dry
+  rig (e.g. `DRY_CHARGE_PER_TASK_MICRO`), so `_dry_pipeline`'s `power_step` has a cost to project.
+
+- [ ] **Step 1:** write tests — a real `calibrate` writes `calibration.json` with a `disk` block and
+  `screening_last_end` and **no** `quota` key; the parser rejects `--pct-per-run`.
+- [ ] **Step 2–4:** fail → implement (strip the quota block; update `_calibration` and its callers;
+  drop the quota import) → verify. The dry pipeline still runs end to end.
+- [ ] **Step 5: Commit** — `feat(bench): calibrate stores only disk and screening_last_end (D7)`.
+
+---
+
+### Task 3: `power` computes the cost projection + pace feasibility; refuses an over-cap plan
+
+**Files:** Modify `bench/power.py` and `bench/cli.py`'s `power_step`. The screening-scope charge is
+read from the budget journal (real) via `Budget.view()` read-only, or from the dry scripted charge.
+Test: `tests/bench/test_power.py`, `tests/bench/test_bench_cli.py`.
+
+**Interfaces — consumes** `stages.CostProjection`/`weeks_at_pace`, `power.plan` (unchanged sizing).
+**Produces:**
+- A function `feasible(plan_runs: int, projection_micro: int, *, r: int, m: int, cap: int) ->
+  tuple[bool, str]` encoding spec 794: `fits_cap = projection_micro + r + m <= cap`;
+  `fits_pace = weeks_at_pace(plan_runs) <= WEEKS`. Returns `(recordable, verdict_reason)`. A plan
+  that does not fit the cap is **not recordable** (the caller raises `CliError`, owner raises the cap
+  and re-runs); a plan that fits the cap but not the pace (or is statistically underpowered) is
+  recordable with verdict `underpowered`.
+- `power_step(ws)` gains the cap/R/M + per-task charge inputs: for a **real** confirmation it reads
+  the screening scope's authorised `cap`/`r` and the journal spend via `Budget.view()` (read-only,
+  `require_real_state` already guards the command host); for a **dry** run it uses the scripted charge
+  and a scripted cap so the verdict path still exercises. The optional arms are admitted only while
+  `fits_cap`/`fits_pace`/disk all still hold (spec 794) — extend the existing optional-arm loop.
+- `power.json` gains `projection_micro`, `cap_micro`, `r_micro`, `m_micro`, `weeks_at_pace`,
+  `recordable`; the verdict stays `powered`/`underpowered`. The sizing fields are unchanged.
+
+- [ ] **Step 1:** write tests — `feasible` returns not-recordable when `projection+R+M > cap`;
+  recordable+`underpowered` when it fits the cap but `weeks_at_pace > 6`; recordable+`powered`
+  otherwise. A dry `power_step` with the scripted charge produces a verdict and never touches a real
+  journal. A real `power_step` reading a seeded screening-scope journal projects the cost.
+- [ ] **Step 2–4:** fail → implement → verify (full dry pipeline still green).
+- [ ] **Step 5: Commit** — `feat(bench): power projects cost + pace and refuses an over-cap plan (D7)`.
+
+---
+
+### Task 4: `power-history.jsonl` + sha256 chain; `e4.json` power-run count
+
+**Files:** Modify `bench/power.py`/`cli.py` write path and `bench/report.py` (`e4.json` schema).
+Test: `tests/bench/test_power.py`, `tests/bench/test_report.py`.
+
+**Interfaces — produces** (spec 881–888):
+- Each new `power` **result** (changed from the last) is appended to `power-history.jsonl` and synced,
+  then `power.json` is rewritten; identical inputs rewrite `power.json` from the same result without
+  growing the history. The plan records the history's sha256; `e4.json` records the number of `power`
+  runs (the history line count).
+- A canonical sha256 over the history (same style as the other anchors) is added; `e4.json` gains
+  `power_runs: int` and `power_history_sha256: str`.
+
+- [ ] **Step 1:** write tests — two `power` runs with identical inputs leave `power-history.jsonl`
+  with one line and a stable sha256; a changed input appends a second line and bumps the count in
+  `e4.json`.
+- [ ] **Step 2–4:** fail → implement → verify.
+- [ ] **Step 5: Commit** — `feat(bench): power-history chain and the power-run count in e4.json (D7)`.
+
+---
+
+### Task 5: Delete `bench/quota.py`; integration, drift-check, full gate
+
+- [ ] **Step 1:** confirm no non-test module imports `bench.quota` (grep); delete `bench/quota.py`
+  and `tests/bench/test_quota.py`; drop the dead `quota`-record comment lines in `bench/ledger.py`
+  (`:19`) and `bench/budget.py` (`:44`, keep the lock comment, drop any stale quota phrasing);
+  update `tests/bench/test_scheduler.py`/`test_proxy.py` if they still import quota symbols.
+- [ ] **Step 2: Full gate** — `pytest` (coverage ≥ 90 %), `ruff check .`, `ruff format --check .`,
+  `mypy --strict token_sparen bench`, `evals/e2/run.py --strict`, perf. Report failures by name.
+- [ ] **Step 3: Drift-check + commit** — `drift-checker` against D7 (785–888); record decisions in
+  the repo `MEMORY.md`; `check_denylist`; commit `refactor(bench): delete quota.py now that power/calibrate no longer need it (D7)`.
+
+---
+
+## Self-review notes
+
+- **Spec coverage:** D7 793 → Task 2; 794 → Task 1 (`weeks_at_pace`) + Task 3 (`feasible`); 831–839 →
+  Task 1 (`CostProjection.micros`) + Task 3 (journal read); 881–888 → Task 4; the `quota.py` deletion
+  (789 "removed") → Task 5.
+- **Sizing unchanged:** `power.plan`/`required_size`/`power` are untouched; only the feasibility/cost
+  gate and the stored outputs change.
+- **Dry vs real:** every `power`/`calibrate` path has a journal-free dry branch so the CI dry pipeline
+  stays green; the real journal is read-only here (no records written — that is the run-path part).
+- **Open question for the cold review:** the exact per-task **charge** source for a real `power` —
+  spec 831 says "the journal of the `screening` scope … includes crashed attempts." Confirm whether
+  the charge is `total screening spend / screening task count` or a per-task settle aggregation, and
+  how a screening scope with zero spend (not yet run) is handled (likely: `power` requires screening
+  to have run, as today via `screening_last_end`).
+
+---
+
+## PARKED after cold review (2026-12-03): reorder before implementing
+
+A zero-context cold review returned **3 blockers + 5 majors**; more importantly it surfaced a
+sequencing fact that reorders the roadmap. **Do not implement this plan as written.** The real
+`power` projection reads the **screening-scope budget journal** (per-arm `settle` charges), which is
+written only by the **run-path budget wiring** — a later part. So projection's *real* path is
+downstream of run-path, which is itself downstream of rehearsal (it needs the `rehearsal_id`).
+Correct order: **rehearsal/smoke (D9) → run-path → projection → report.** Build projection only once
+run-path has pinned the journal shape this plan must read.
+
+### Findings to fold in when projection is next picked up (grounded in the review)
+1. **Feasibility uses the CONFIRMATION scope's `cap`/`r`, not screening's** (spec 794/854/879).
+   Screening supplies only the per-task charge (831). `M` is the per-run reserve `m` (it is on
+   `run_open`, not `authorise`, budget.py) — pin where `power` obtains it before any confirmation run.
+2. **The projection is PER ARM** (spec 835-839): `charge_per_task(arm) = Σ that arm's screening
+   settle (known+estimated) / screening task count`; `projection = model_factor × 1.5 ×
+   Σ_arms(charge_per_task × planned_tasks)`, recomputed as each optional arm is admitted. Not a
+   scalar. Read it by iterating `State.runs` filtered to `scope=="screening"`, grouping by the arm
+   parsed from `key_id` (pin the key_id arm-encoding) — NOT `Campaign.spent` (per-scope only).
+3. **`model_factor` is spec-defined (842-845):** largest per-token-class ratio of the confirmation
+   model's current price over screening's `stage_fixed.prices`, dearest confirmation / cheapest
+   non-zero screening, floored at 1. Assign it a task + name the price-table/`stage_fixed` sources.
+4. **Real path depends on the deferred screening journal** (run-path writes it). Tests seed a
+   journal; the part is not end-to-end runnable until run-path lands — state the dependency.
+5. **Import cycle:** `stages` already imports `power`; `feasible` cannot live in `power.py` with a
+   module-level `from bench.stages import ...`. Place the admission logic in `stages` (local import
+   of power if needed) or use a function-local import.
+6. **The admission core is `stages._limits`/`fits`/`plan_confirmation`/`confirmation_spec`** (all
+   typed on `QuotaProjection`), driven from `power_step`. The rewrite to cost+pace must own these and
+   their new signatures; `tests/bench/test_stages.py` (`quota=`/`ROOMY_QUOTA`/`fits(...)`) is rewritten.
+7. **`e4.json` also needs `cap_increases`** (spec 888-889): confirmation authorisations after the
+   first `power` whose cap exceeds every earlier one. Add it or state its deferral (needs `authorise`
+   records → tied to the run-path/budget sequencing).
+8. **`build_report` has no workspace/history access** (report.py:979-990 takes only `power` dict).
+   Define how `power_runs`/`power_history_sha256`/`cap_increases` reach `e4.json` (new param, or
+   compute in `report_step` and fold into the `power` mapping).
+   MINORs: `_calibration`'s only projection consumer is `power_step` (line 1089 is inside it; the
+   other callers are `cmd_calibrate`); line drift (`cmd_calibrate` is ~1417-1457); the dry
+   `_calibration` write still emits a `quota` block to rewrite; the three removed `calibrate` args are
+   created in a shared parser loop that must be restructured, and `power_step` prints
+   `quota.weeks_needed(...)` at ~1106 to switch to `weeks_at_pace`.
+
+Deletion coverage (Task 5) was confirmed adequate. The quota.py deletion itself can only happen once
+`stages`/`cli` stop importing it, i.e. as part of this reworked part.
