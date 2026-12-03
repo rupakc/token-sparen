@@ -14,6 +14,7 @@ import pytest
 
 from bench import budget as bd
 from bench import budget_cli, cli
+from bench import credentials as cr
 from bench.budget import Budget, State, new_id
 from bench.credentials import CliError
 
@@ -32,11 +33,11 @@ def _sha(text: str) -> str:
 
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """A temporary home that both ``_pwd_home`` and ``$HOME`` agree on (so the real
+    """A temporary home that both ``credentials.pwd_home`` and ``$HOME`` agree on (so the real
     ``~/.token-sparen-bench`` is never touched), with the state override unset."""
     h = tmp_path / "home"
     h.mkdir(mode=0o700)
-    monkeypatch.setattr(budget_cli, "_pwd_home", lambda: h)
+    monkeypatch.setattr(cr, "pwd_home", lambda: h)
     monkeypatch.setenv("HOME", str(h))
     monkeypatch.delenv(ACCOUNT_ENV, raising=False)
     yield h
@@ -92,12 +93,12 @@ def _seed_ready(account: Path, ws: cli.Workspace, campaign: str = "m5") -> str:
 
 def test_require_real_state_refuses_env_and_foreign_home(home: Path) -> None:
     account = _account(home)
-    assert budget_cli._require_real_state({"HOME": str(home)}) == account
-    assert budget_cli._require_real_state({}) == account  # HOME unset is allowed
+    assert cr.require_real_state({"HOME": str(home)}) == account
+    assert cr.require_real_state({}) == account  # HOME unset is allowed
     with pytest.raises(CliError):
-        budget_cli._require_real_state({ACCOUNT_ENV: str(home), "HOME": str(home)})
+        cr.require_real_state({ACCOUNT_ENV: str(home), "HOME": str(home)})
     with pytest.raises(CliError):
-        budget_cli._require_real_state({"HOME": str(home / "elsewhere")})
+        cr.require_real_state({"HOME": str(home / "elsewhere")})
 
 
 def test_budget_state_new_ready_broken(tmp_path: Path, home: Path) -> None:

@@ -36,7 +36,7 @@ from bench.cli import (
     _write_json,
     open_workspace,
 )
-from bench.credentials import read_token
+from bench.credentials import KEY_PREFIX, read_token
 from bench.freeze import FrozenPlugin, freeze
 from bench.grade import Grader, grade_stage, preflight, preflight_ok, preflight_reasons
 from bench.leak import API_KEY_ENV
@@ -49,7 +49,6 @@ STAGE = "screening"
 MODEL = "claude-sonnet-5-5"
 ARMS = ("baseline", "token-sparen")
 SHUFFLE_SEED = 20261201
-KEY_PREFIX = "sk-ant-api"
 
 
 def mini_tasks() -> list[Task]:

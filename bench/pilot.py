@@ -41,14 +41,12 @@ from bench.backends import (
     RunRequest,
     container_name,
 )
-from bench.credentials import EXIT_USAGE, CliError, read_token
+from bench.credentials import EXIT_USAGE, CliError, read_key, refuse_credential_env
 from bench.freeze import FreezeError, freeze, verify
-from bench.leak import API_KEY_ENV, TOKEN_ENV, _force_remove, needles, quarantine, scan_for_token
+from bench.leak import API_KEY_ENV, _force_remove, needles, quarantine, scan_for_token
 from bench.pilot_verdict import MAX_TEXT, judge, measure
 from bench.tasks import PoolError
 
-CREDENTIAL_VARS = (API_KEY_ENV, "ANTHROPIC_AUTH_TOKEN", TOKEN_ENV)
-KEY_PREFIX = "sk-ant-api"
 LABEL = "label=tsb.campaign"
 EXIT_STOP = 1
 CODE_ROOT = Path(__file__).resolve().parent  # entry.sh and patch.py are mounted from here
@@ -125,22 +123,6 @@ def _purge(state: Path, backend: DockerBackend) -> str | None:
                 ps.require_private(run_dir, directory=True)
                 quarantine(run_dir, [])
     return problem
-
-
-def _refuse_credentials_env() -> None:
-    present = [name for name in CREDENTIAL_VARS if name in os.environ]
-    if present:
-        raise CliError(f"unset {', '.join(present)}: the key comes from --key-file only")
-
-
-def _read_key(path: Path) -> str:
-    try:
-        key = read_token(path)
-    except OSError as exc:  # a directory passes its open and fails later
-        raise CliError("the key file cannot be read") from exc
-    if not key.startswith(KEY_PREFIX):
-        raise CliError("the key file does not hold an Anthropic API key")
-    return key
 
 
 # --------------------------------------------------------------------------- one attempt
@@ -313,7 +295,7 @@ def _summary(doc: dict[str, Any]) -> str:
 
 def cmd_init(args: argparse.Namespace) -> int:
     state = ps.state_dir()
-    _refuse_credentials_env()
+    refuse_credential_env(os.environ)
     if os.path.lexists(state):
         raise CliError("the pilot state already exists: init runs once")
     pp.require_mountable(pp.REPO, CODE_ROOT, args.workspace.resolve(), state)
@@ -349,7 +331,7 @@ def _run_attempts(state: Path, key_file: Path, first: int, last: int) -> int:
         raise CliError("the smoke attempts are not complete")
     if n > last:
         raise CliError("nothing left to start with this command")
-    key = _read_key(key_file)
+    key = read_key(key_file)
     backend = _backend(
         plan.workspace / "toolchain",
         plan.workspace / "templates",
@@ -372,7 +354,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     with ps.hold_lock(state):
         docker = _backend(state, state)
         problem = _purge(state, docker)  # before any refusal below
-        _refuse_credentials_env()
+        refuse_credential_env(os.environ)
         if problem:
             raise CliError(problem)
         if rest and not args.owner_approved_smoke:
@@ -392,7 +374,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     state = ps.state_dir()
-    _refuse_credentials_env()
+    refuse_credential_env(os.environ)
     ps.require_state(state)
     with ps.hold_lock(state):
         _say(f"committed: ${ps.committed_usd(state, pp.COMMITTED_USD):.2f}")

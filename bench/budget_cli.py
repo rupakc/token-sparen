@@ -19,7 +19,6 @@ import datetime as dt
 import hashlib
 import json
 import os
-from collections.abc import Mapping
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
@@ -35,7 +34,7 @@ from bench.budget_log import (
     JournalLost,
     JournalMissing,
 )
-from bench.credentials import CliError
+from bench.credentials import CliError, require_real_state
 
 ACCOUNT_ENV = bd.ACCOUNT_ENV
 ACCOUNT_DIRNAME = bd.ACCOUNT_DIRNAME
@@ -46,28 +45,6 @@ BudgetState = Literal["new", "ready", "broken"]
 
 
 # --- identity and paths -------------------------------------------------------------------------
-
-
-def _pwd_home() -> Path:
-    """The home directory from the password database (the monkeypatch seam for tests)."""
-    import pwd
-
-    return Path(pwd.getpwuid(os.getuid()).pw_dir)
-
-
-def _require_real_state(environ: Mapping[str, str]) -> Path:
-    """The real account state directory (``<home>/.token-sparen-bench``), refusing a set
-    ``TOKEN_SPAREN_BENCH_STATE`` or a ``$HOME`` that differs from the password database's home
-    (spec l.455-457)."""
-    home = _pwd_home()
-    if environ.get(ACCOUNT_ENV) is not None:
-        raise CliError(
-            f"the budget commands use the real state only; unset {ACCOUNT_ENV} (it is for dry runs)"
-        )
-    host_home = environ.get("HOME")
-    if host_home is not None and host_home != str(home):
-        raise CliError("$HOME differs from the account owner's home; the budget state is refused")
-    return home / ACCOUNT_DIRNAME
 
 
 def _policy_path() -> Path:
@@ -248,7 +225,7 @@ def _open_journal(account: Path) -> Budget:
 
 
 def cmd_budget_init(args: argparse.Namespace) -> int:
-    account = _require_real_state(os.environ)
+    account = require_real_state(os.environ)
     ws = cli.open_workspace(args)
     cli._require_harness(ws)  # the pinned harness clone, like the other real commands (spec l.369)
     campaign = args.campaign
@@ -328,7 +305,7 @@ def _check_price_date(date_str: str) -> None:
 
 
 def cmd_budget_authorise(args: argparse.Namespace) -> int:
-    account = _require_real_state(os.environ)
+    account = require_real_state(os.environ)
     ws = cli.open_workspace(args)
     cli._require_harness(ws)  # the pinned harness clone, like the other real commands (spec l.369)
     campaign, scope = args.campaign, args.scope
@@ -398,7 +375,7 @@ def _status_lines(state: State) -> list[str]:
 
 
 def cmd_budget_status(args: argparse.Namespace) -> int:
-    account = _require_real_state(os.environ)
+    account = require_real_state(os.environ)
     ws = cli.open_workspace(args)  # located only for the broken-state warning (spec l.480)
     try:
         state = Budget(account).view()
@@ -418,7 +395,7 @@ def cmd_budget_status(args: argparse.Namespace) -> int:
 
 
 def cmd_budget_end_campaign(args: argparse.Namespace) -> int:
-    account = _require_real_state(os.environ)
+    account = require_real_state(os.environ)
     ws = cli.open_workspace(args)
     cli._require_harness(ws)  # the pinned harness clone, like the other real commands (spec l.369)
     campaign, reason = args.campaign, args.reason
@@ -444,7 +421,7 @@ def cmd_budget_end_campaign(args: argparse.Namespace) -> int:
 
 
 def cmd_budget_clear_stop(args: argparse.Namespace) -> int:
-    account = _require_real_state(os.environ)
+    account = require_real_state(os.environ)
     ws = cli.open_workspace(args)  # no account lock (spec l.171-173 names only end-campaign et al.)
     cli._require_harness(ws)  # the pinned harness clone, like the other real commands (spec l.369)
     campaign, stop_id, reason = args.campaign, args.stop, args.reason
