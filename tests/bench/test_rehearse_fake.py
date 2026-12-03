@@ -45,18 +45,16 @@ def test_server_captures_the_key_it_received() -> None:
         up.close()
 
 
-def test_script_streams_then_tool_then_retry_then_final() -> None:
+def test_script_tool_then_retry_then_final() -> None:
     up = rf.FakeUpstream(rf.rehearsal_script())
     try:
         first = _send(up.port)
-        assert b"message_start" in first and b"message_stop" in first  # a streamed turn
+        # a streamed turn carrying a tool call the client must answer (non-terminal)
+        assert b"message_start" in first and b"tool_use" in first
         second = _send(up.port)
-        assert b"tool_use" in second  # a tool call the client must answer
+        assert b"429" in second.split(b"\r\n", 1)[0] and b"retry-after" in second.lower()
         third = _send(up.port)
-        assert b" 429 " in third or b"429" in third.split(b"\r\n", 1)[0]  # retry-after error
-        assert b"retry-after" in third.lower()
-        fourth = _send(up.port)
-        assert b"end_turn" in fourth and b"tool_use" not in fourth  # terminates the loop
+        assert b"end_turn" in third and b"tool_use" not in third  # terminates the loop
     finally:
         up.close()
 

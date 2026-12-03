@@ -322,3 +322,36 @@ def test_proxy_rehearse_record_needs_model(capsys: pytest.CaptureFixture[str]) -
 def test_proxy_rehearse_model_without_record_is_refused(capsys: pytest.CaptureFixture[str]) -> None:
     rc = cli.main(["proxy", "rehearse", "--stage", "screening", "--model", "m", "--out", "/x"])
     assert rc == 2 and "record" in capsys.readouterr().err
+
+
+def test_proxy_rehearse_rejects_a_bad_stage(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli.main(["proxy", "rehearse", "--stage", "bogus", "--out", "/x"])
+    assert rc == 2 and "stage" in capsys.readouterr().err
+
+
+def test_proxy_rehearse_rejects_a_traversal_arm(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli.main(["proxy", "rehearse", "--stage", "screening", "--arm", "../evil", "--out", "/x"])
+    assert rc == 2 and "arm" in capsys.readouterr().err
+
+
+def test_write_json_makes_private_0700_dirs(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    rd = tmp_path / "run"
+    rd.mkdir()
+    init = {"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}
+    (rd / "stream.jsonl").write_text(json.dumps(init) + "\n", encoding="utf-8")
+    result = rehearse.ChildResult(
+        outcome=SimpleNamespace(proxy=_report()),  # type: ignore[arg-type]
+        recovered=False,
+        upstream_saw_key=True,
+    )
+    rehearse.run_check_mode(
+        result, run_dir=rd, key=CHECK_KEY, workspace=tmp_path,
+        stage="screening", arm="baseline", rehearsal_id="a" * 64,
+    )  # fmt: skip
+    if os.name == "posix":
+        import stat as _stat
+
+        for d in (tmp_path / "rehearsal", tmp_path / "rehearsal" / "screening"):
+            assert _stat.S_IMODE(d.stat().st_mode) == 0o700, d

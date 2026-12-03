@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 import string
@@ -234,6 +235,7 @@ def run_child(
 # --- the parent's fake key and the check-mode checks (D9 1019-1029) -----------------------------
 
 KEY_SOURCE = "ANTHROPIC_API_KEY"  # check 1: Claude Code's init record must name this source
+_ARM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")  # a safe arm name (no path separators or ..)
 
 
 def random_fake_key() -> str:
@@ -270,10 +272,14 @@ def check_key_absent_from_outputs(
     """Check 5 (spec 1028-1029): the planted fake key is in no output (and every output was
     scanned), but the fake upstream did receive it."""
     scan = scan_for_key([run_dir], key)
-    if scan.hits:
-        return False, "the key or a credential leak was found in the outputs"
+    # scan.hits already includes unscanned paths, so test the specific causes first for an
+    # accurate reason (the key's own forms, then an unreadable output, then any other leak).
+    if scan.key_hit:
+        return False, "the fake key was found in an output"
     if scan.unscanned:
         return False, "an output could not be scanned (fail closed)"
+    if scan.hits:
+        return False, "a credential leak was found in an output"
     if not upstream_saw_key:
         return False, "the fake upstream never received the key"
     return True, ""
@@ -295,8 +301,18 @@ class ArmReport:
 
 
 def _write_json(path: Path, doc: dict[str, Any]) -> None:
-    """Write ``doc`` as private JSON (0700 dir, 0600 file), replacing atomically."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    """Write ``doc`` as private JSON (0700 dirs, 0600 file), replacing atomically. Every directory
+    created below the first existing ancestor is made 0700 (mkdir's mode is subject to the umask,
+    so each is chmod'd explicitly), not only the leaf."""
+    missing: list[Path] = []
+    cur = path.parent
+    while not cur.exists():
+        missing.append(cur)
+        cur = cur.parent
+    for d in reversed(missing):
+        d.mkdir(mode=0o700)
+        if os.name == "posix":
+            os.chmod(d, 0o700)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(doc, sort_keys=True, indent=2), encoding="utf-8")
     if os.name == "posix":
@@ -429,6 +445,10 @@ def cmd_rehearse(args: Any) -> int:
         raise CliError("--record needs --model ID (the stage model, record mode)")
     if not args.record and args.model:
         raise CliError("--model is for --record only")
+    if args.stage not in cli.STAGES:
+        raise CliError(f"--stage must be one of {', '.join(cli.STAGES)}")
+    if args.arm is not None and not _ARM_RE.fullmatch(args.arm):
+        raise CliError("--arm must be a simple name (letters, digits, '-' and '_' only)")
     ws = cli.open_workspace(args)
     if ws.dry_run:
         raise CliError("rehearsal is a real command; use a real --out workspace (not a dry one)")

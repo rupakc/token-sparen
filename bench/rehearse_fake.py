@@ -213,10 +213,15 @@ def send_all(sock: socket.socket, data: bytes) -> None:
 
 
 def rehearsal_script(model: str = "claude-sonnet-5-5") -> Script:
-    """A deterministic multi-turn script exercising D9 check 3's three behaviours in order, then a
-    terminating turn: (1) streamed text; (2) a tool call the client must answer; (3) a 429 with
-    ``retry-after``; (4+) a plain ``end_turn`` text with no tool calls, which ends the agent loop.
-    Every turn reports tiny usage so all three settle before any cap."""
+    """A deterministic multi-turn script exercising D9 check 3's three behaviours, then a
+    terminating turn. The **early** turns must be non-terminal or the agent loop would stop after
+    one request: (1) streamed text with a ``tool_use`` block the client must answer; (2) a 429 with
+    ``retry-after`` (the client retries); (3+) a plain ``end_turn`` text with no tool calls, which
+    ends the loop. Every turn reports tiny usage so all three settle before any cap.
+
+    Note: each SSE turn is sent as one framed response. Asserting "events arrive before the response
+    finishes" (check 3's incremental-streaming clause) needs an incremental/chunked send with
+    flushes; that is part of the owner-host check-3 layer, not this CI-level fake."""
     turns = {"n": 0}
     lock = threading.Lock()
 
@@ -224,11 +229,9 @@ def rehearsal_script(model: str = "claude-sonnet-5-5") -> Script:
         with lock:
             turns["n"] += 1
             n = turns["n"]
-        if n == 1:
-            send_all(sock, sse_response(_known_stream(model)))
-        elif n == 2:
+        if n == 1:  # streamed text + a tool call (non-terminal, so the loop continues)
             send_all(sock, sse_response(_known_stream(model, tool=True)))
-        elif n == 3:
+        elif n == 2:  # a retry-after error the client must handle
             send_all(
                 sock,
                 json_response(
@@ -240,7 +243,7 @@ def rehearsal_script(model: str = "claude-sonnet-5-5") -> Script:
                     extra=(("retry-after", "1"),),
                 ),
             )
-        else:
+        else:  # a plain end_turn text: the agent loop terminates
             send_all(sock, sse_response(_known_stream(model)))
 
     return script
