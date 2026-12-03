@@ -195,3 +195,47 @@ def test_check_key_absent_from_outputs(tmp_path: Path) -> None:
     # a leaked key in an output fails
     (rd / "leak.txt").write_text("see " + CHECK_KEY, encoding="utf-8")
     assert not rehearse.check_key_absent_from_outputs(rd, CHECK_KEY, upstream_saw_key=True)[0]
+
+
+def test_run_check_mode_writes_a_passing_file(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    rd = tmp_path / "run"
+    rd.mkdir()
+    init = {"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}
+    (rd / "stream.jsonl").write_text(json.dumps(init) + "\n", encoding="utf-8")
+    (rd / "out.txt").write_text("a clean output", encoding="utf-8")
+    result = rehearse.ChildResult(
+        outcome=SimpleNamespace(proxy=_report()),  # type: ignore[arg-type]
+        recovered=False,
+        upstream_saw_key=True,
+    )
+    report = rehearse.run_check_mode(
+        result, run_dir=rd, key=CHECK_KEY, workspace=tmp_path,
+        stage="screening", arm="baseline", rehearsal_id="a" * 64,
+    )  # fmt: skip
+    assert report.passed
+    doc = json.loads((tmp_path / "rehearsal" / "screening" / "baseline.json").read_text("utf-8"))
+    assert doc["passed"] is True and doc["rehearsal_id"] == "a" * 64
+    assert set(doc["checks"]) == set(rehearse._CI_CHECKS)
+
+
+def test_run_check_mode_fails_and_records_the_reason(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    rd = tmp_path / "run"
+    rd.mkdir()
+    init = {"type": "system", "subtype": "init", "apiKeySource": "none"}
+    (rd / "stream.jsonl").write_text(json.dumps(init) + "\n", encoding="utf-8")
+    result = rehearse.ChildResult(
+        outcome=SimpleNamespace(proxy=_report()),  # type: ignore[arg-type]
+        recovered=False,
+        upstream_saw_key=True,
+    )
+    report = rehearse.run_check_mode(
+        result, run_dir=rd, key=CHECK_KEY, workspace=tmp_path,
+        stage="screening", arm="baseline", rehearsal_id="a" * 64,
+    )  # fmt: skip
+    assert not report.passed and "1_api_key_source" in report.reasons
+    doc = json.loads((tmp_path / "rehearsal" / "screening" / "baseline.json").read_text("utf-8"))
+    assert doc["passed"] is False

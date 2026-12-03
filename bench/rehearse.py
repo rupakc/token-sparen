@@ -277,3 +277,74 @@ def check_key_absent_from_outputs(
     if not upstream_saw_key:
         return False, "the fake upstream never received the key"
     return True, ""
+
+
+# --- check mode: run the checks and write the per-arm file (D9 1014-1017) -----------------------
+
+
+@dataclass
+class ArmReport:
+    """One arm's check-mode result (spec 1015): the rehearsal id and every check's pass/reason."""
+
+    stage: str
+    arm: str
+    rehearsal_id: str
+    passed: bool
+    checks: dict[str, bool]
+    reasons: dict[str, str]
+
+
+def _write_json(path: Path, doc: dict[str, Any]) -> None:
+    """Write ``doc`` as private JSON (0700 dir, 0600 file), replacing atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(doc, sort_keys=True, indent=2), encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+# the CI-checkable checks (1, 4, 5); checks 2, 3 and 6 are the owner-host integration (D9 1023-1031)
+_CI_CHECKS = ("1_api_key_source", "4_no_disallowed_tools", "5_key_absent")
+
+
+def run_check_mode(
+    result: ChildResult,
+    *,
+    run_dir: Path,
+    key: str,
+    workspace: Path,
+    stage: str,
+    arm: str,
+    rehearsal_id: str,
+) -> ArmReport:
+    """Run the CI-checkable checks on a child's result and write
+    ``W/rehearsal/<stage>/<arm>.json`` with the id and every check (spec 1014-1017). A passing file
+    with the current id is what ``smoke`` and ``run`` require for the arm. Checks 2/3/6 (real
+    container surfaces, the multi-turn behaviours) are added by the owner-host integration."""
+    report = result.outcome.proxy if result.outcome is not None else None
+    raw = {
+        "1_api_key_source": check_api_key_source(run_dir),
+        "4_no_disallowed_tools": (
+            check_no_disallowed_tools(report) if report is not None else (False, "no proxy report")
+        ),
+        "5_key_absent": check_key_absent_from_outputs(
+            run_dir, key, upstream_saw_key=result.upstream_saw_key
+        ),
+    }
+    checks = {name: ok for name, (ok, _reason) in raw.items()}
+    reasons = {name: reason for name, (ok, reason) in raw.items() if not ok}
+    passed = all(checks.values())
+    arm_report = ArmReport(stage, arm, rehearsal_id, passed, checks, reasons)
+    _write_json(
+        workspace / "rehearsal" / stage / f"{arm}.json",
+        {
+            "rehearsal_id": rehearsal_id,
+            "stage": stage,
+            "arm": arm,
+            "passed": passed,
+            "checks": checks,
+            "reasons": reasons,
+        },
+    )
+    return arm_report
