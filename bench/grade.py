@@ -46,7 +46,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, get_args
 
-from bench.leak import TOKEN_ENV, scan_for_token, token_from_env
+from bench.credentials import CREDENTIAL_VARS
+from bench.leak import scan_for_token, token_from_env
 from bench.ledger import (
     CHAIN_FIELD,
     GENESIS,
@@ -268,7 +269,8 @@ class LocalSwebench:
         caches inside ``<workspace>/grading-home`` (nothing is written under the real home).
         Docker is reached through ``DOCKER_HOST`` or the default socket, not the home."""
         env = dict(os.environ if self._environ is None else self._environ)
-        env.pop(TOKEN_ENV, None)  # the grader never sees the agent's credential
+        for var in CREDENTIAL_VARS:  # the grader never sees any of the three credentials (D2)
+            env.pop(var, None)
         env.pop("DOCKER_DEFAULT_PLATFORM", None)
         home = self.workspace / GRADER_HOME
         env |= {

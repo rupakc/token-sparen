@@ -140,6 +140,32 @@ def _preds(tmp_path: Path, ids: Sequence[str], model: str = "baseline") -> Path:
     return path
 
 
+def test_env_strips_all_three_credential_vars(tmp_path: Path) -> None:
+    """The grader subprocess never sees any of the three credential variables (D2 l.216)."""
+    fake = {
+        "ANTHROPIC_API_KEY": "a",
+        "ANTHROPIC_AUTH_TOKEN": "b",
+        "CLAUDE_CODE_OAUTH_TOKEN": "c",
+        "PATH": "/usr/bin",
+    }
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True, exist_ok=True)
+    local = gr.LocalSwebench(
+        venv,
+        tmp_path / "ds.jsonl",
+        tmp_path / "reports",
+        "swebench-pinned-arm64",
+        workspace=tmp_path,
+        environ=fake,
+        capper=FakeCapper(),
+    )
+    env = local.env()
+    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+        assert var not in env
+    assert env["PATH"] == "/usr/bin"
+    assert env["HOME"] == str(tmp_path / gr.GRADER_HOME)
+
+
 # --- grade mode and commands ----------------------------------------------------------------
 
 
