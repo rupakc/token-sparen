@@ -19,12 +19,23 @@ from typing import Any
 import pytest
 
 from bench import anchors, cli
+from bench import credentials as cr
 from bench import scheduler as sc
 from bench.ledger import Ledger, read_jsonl
 from bench.stages import read_plan
 
 SECRET = "sk-ant-oat01-" + "Z" * 40  # a look-alike, never a real credential
+GOOD_KEY = "sk-ant-api" + "A1b2C3d4" * 4  # a well-formed shape, never a real key
 _FORBIDDEN = ("docker", "claude", "swebench")
+
+
+def _key_file(tmp_path: Path) -> Path:
+    """A 0600 ``--key-file`` holding a well-formed key, for the real-run startup tests."""
+    p = tmp_path / "key"
+    p.write_text(GOOD_KEY + "\n", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(p, 0o600)
+    return p
 
 
 def _guard(real: Any) -> Any:
@@ -42,15 +53,19 @@ def _guard(real: Any) -> Any:
 def no_real_tools(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> Path:
-    """docker / claude / swebench subprocesses raise; the real account dir is a fresh temp path
-    that must stay untouched; no token in the environment."""
+    """docker / claude / swebench subprocesses raise; the real account dir (a temp home's
+    ``.token-sparen-bench``) must stay untouched; no credential variable in the environment and no
+    ``TOKEN_SPAREN_BENCH_STATE`` (the real-run identity guard refuses it)."""
     monkeypatch.setattr(subprocess, "run", _guard(subprocess.run))
     monkeypatch.setattr(subprocess, "Popen", _guard(subprocess.Popen))
-    account = tmp_path_factory.mktemp("acct") / "real-account"
-    monkeypatch.setenv("TOKEN_SPAREN_BENCH_STATE", str(account))
-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    h = tmp_path_factory.mktemp("home")
+    monkeypatch.setattr(cr, "pwd_home", lambda: h)
+    monkeypatch.setenv("HOME", str(h))
+    monkeypatch.delenv("TOKEN_SPAREN_BENCH_STATE", raising=False)
+    for var in cr.CREDENTIAL_VARS:
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv(cli.OUT_ENV, raising=False)
-    return account
+    return h / cr.ACCOUNT_DIRNAME
 
 
 @pytest.fixture(scope="module")
@@ -59,13 +74,17 @@ def dry_ws(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     mp = pytest.MonkeyPatch()
     mp.setattr(subprocess, "run", _guard(subprocess.run))
     mp.setattr(subprocess, "Popen", _guard(subprocess.Popen))
-    account = tmp_path_factory.mktemp("acct-m") / "real-account"
-    mp.setenv("TOKEN_SPAREN_BENCH_STATE", str(account))
-    mp.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    h = tmp_path_factory.mktemp("home-m")
+    mp.setattr(cr, "pwd_home", lambda: h)
+    mp.setenv("HOME", str(h))
+    mp.delenv("TOKEN_SPAREN_BENCH_STATE", raising=False)
+    for var in cr.CREDENTIAL_VARS:
+        mp.delenv(var, raising=False)
+    account = h / cr.ACCOUNT_DIRNAME
     ws = tmp_path_factory.mktemp("bench") / "ws"
     try:
         assert cli.main(["run", "--dry-run", "--campaign", "ci", "--out", str(ws)]) == 0
-        assert not account.exists(), "the dry run must never touch the real quota account"
+        assert not account.exists(), "the dry run must never touch the real account"
         yield ws
     finally:
         mp.undo()
@@ -166,11 +185,119 @@ def test_real_run_refuses_untagged_freeze(
     rc = cli.main(["freeze", "--stage", "screening", "--ref", "v1.0.0-rc1", "--out", str(ws)])
     assert rc == 2 and "v0.5.0-screen1" in capsys.readouterr().err
     assert not (ws / "frozen" / "screening").exists()
-    # and nothing runs without a freeze
+    # and nothing runs without a freeze (a valid key + clean identity get past the new startup
+    # checks, so the freeze refusal is the one that fires)
+    key = str(_key_file(tmp_path))
     argv = ["run", "--stage", "screening", "--campaign", "m5", "--model", "m", "--out", str(ws)]
-    assert cli.main(argv) == 2
+    assert cli.main([*argv, "--key-file", key]) == 2
     assert "freeze" in capsys.readouterr().err
     assert not (ws / "stages" / "screening" / "ledger.jsonl").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="real workspaces are refused on Windows")
+def test_real_run_refuses_credential_env_before_any_write(
+    no_real_tools: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-apiXXXXXXXX")
+    ws = tmp_path / "real"
+    key = str(_key_file(tmp_path))
+    argv = ["run", "--stage", "screening", "--campaign", "m5", "--model", "m", "--out", str(ws)]
+    assert cli.main([*argv, "--key-file", key]) == 2
+    assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
+    assert not ws.exists()  # the refusal fires before open_workspace writes workspace.json
+
+
+@pytest.mark.skipif(os.name == "nt", reason="real workspaces are refused on Windows")
+def test_real_run_refuses_foreign_state(
+    no_real_tools: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("TOKEN_SPAREN_BENCH_STATE", str(tmp_path / "elsewhere"))
+    ws = tmp_path / "real"
+    key = str(_key_file(tmp_path))
+    argv = ["run", "--stage", "screening", "--campaign", "m5", "--model", "m", "--out", str(ws)]
+    assert cli.main([*argv, "--key-file", key]) == 2
+    assert "TOKEN_SPAREN_BENCH_STATE" in capsys.readouterr().err
+    assert not ws.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="real workspaces are refused on Windows")
+def test_real_run_refuses_a_bad_key_prefix(
+    no_real_tools: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = tmp_path / "bad-key"
+    bad.write_text("sk-ant-oat01-" + "Z" * 40 + "\n", encoding="utf-8")
+    os.chmod(bad, 0o600)
+    ws = tmp_path / "real"
+    argv = ["run", "--stage", "screening", "--campaign", "m5", "--model", "m", "--out", str(ws)]
+    assert cli.main([*argv, "--key-file", str(bad)]) == 2
+    assert "Anthropic API key" in capsys.readouterr().err
+    assert not ws.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="real workspaces are refused on Windows")
+def test_real_run_needs_a_key_file(
+    no_real_tools: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws = tmp_path / "real"
+    argv = ["run", "--stage", "screening", "--campaign", "m5", "--model", "m", "--out", str(ws)]
+    assert cli.main(argv) == 2
+    assert "key file" in capsys.readouterr().err
+    assert not ws.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="real workspaces are refused on Windows")
+def test_real_run_startup_check_order(
+    no_real_tools: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ws = tmp_path / "real"
+    bad = tmp_path / "bad"
+    bad.write_text("not-a-key\n", encoding="utf-8")
+    os.chmod(bad, 0o600)
+    base = ["run", "--stage", "screening", "--campaign", "m5", "--model", "m", "--out", str(ws)]
+    base += ["--key-file", str(bad)]
+    # the credential-env refusal fires before the (also invalid) key file is read
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-apiZZZZZZZZ")
+    assert cli.main(base) == 2
+    assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    # the host refusal fires before any credential/identity/key check
+    monkeypatch.setattr(sc, "_HOST_OS", "nt")
+    assert cli.main(base) == 2
+    assert "macOS or Linux" in capsys.readouterr().err
+    assert not ws.exists()  # nothing written by any failing startup check
+
+
+def test_parser_takes_key_file_not_token_file() -> None:
+    parser = cli.build_parser()
+    ns = parser.parse_args(["preflight", "--out", "/x", "--key-file", "/k"])
+    assert ns.key_file == Path("/k")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["preflight", "--out", "/x", "--token-file", "/k"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="real workspaces are refused on Windows")
+def test_preflight_and_grade_refuse_credential_env_on_the_real_branch(
+    no_real_tools: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sc, "_HOST_OS", "posix")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "x")
+    ws = tmp_path / "real"
+    assert cli.main(["preflight", "--out", str(ws)]) == 2
+    assert "ANTHROPIC_AUTH_TOKEN" in capsys.readouterr().err
+    assert cli.main(["grade", "--stage", "screening", "--out", str(ws)]) == 2
+    assert "ANTHROPIC_AUTH_TOKEN" in capsys.readouterr().err
 
 
 def test_token_comes_from_a_private_file_only(
@@ -208,6 +335,7 @@ def test_real_campaign_refused_on_windows(
 def test_dry_workspace_cannot_publish_or_run_real(
     dry_ws: Path,
     no_real_tools: Path,
+    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -215,8 +343,11 @@ def test_dry_workspace_cannot_publish_or_run_real(
     out = str(dry_ws)
     assert cli.main(["report", "--stage", "confirmation", "--publish", "--out", out]) == 2
     assert "dry run" in capsys.readouterr().err
+    # a valid key + clean identity get past the new startup checks, so the dry-workspace refusal
+    # (inside open_workspace) is the one that fires
+    key = str(_key_file(tmp_path))
     argv = ["run", "--stage", "screening", "--campaign", "ci", "--model", "m", "--out", out]
-    assert cli.main(argv) == 2
+    assert cli.main([*argv, "--key-file", key]) == 2
     assert "dry run" in capsys.readouterr().err
 
 

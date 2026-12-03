@@ -14,8 +14,8 @@ publishes anchors), ``toolchain/`` and ``templates/`` (Task 13), ``dataset.jsonl
 
 Real campaigns (Task 13 onwards) need: a tagged freeze per stage (``v0.5.0-screen1`` for
 screening, ``v1.0.0-rc1`` for confirmation, plain tag names only), the oracle preflight, the
-dedicated OAuth token in a 0600 file (``--token-file`` or ``$TOKEN_SPAREN_BENCH_TOKEN_FILE``;
-never the token itself in the environment or argv), and macOS or Linux. Confirmation writes the
+dedicated API key in a 0600 file (``--key-file``; never a credential in the environment or argv,
+and never the real key in a container), and macOS or Linux. Confirmation writes the
 plan into the ledger (`bench.stages.write_plan`, with the plugin version and the live-pricing date)
 and publishes the plan anchor to the ``bench-anchors`` branch before its first run; then one
 commit per push after every graded block (at most `bench.anchors.RUN_CAP` graded runs per
@@ -66,7 +66,15 @@ from bench.arms import load_arms
 from bench.backends import BackendError, DockerBackend, FakeBackend, ImageBackend, RunOutcome
 from bench.backends import RunRequest as _RunRequest
 from bench.budget import default_account_dir
-from bench.credentials import EXIT_USAGE, TOKEN_FILE_ENV, CliError, read_token
+from bench.credentials import (
+    EXIT_USAGE,
+    TOKEN_FILE_ENV,
+    CliError,
+    read_key,
+    read_token,
+    refuse_credential_env,
+    require_real_state,
+)
 from bench.freeze import FreezeError, FrozenPlugin, FrozenPluginChanged, freeze, verify
 from bench.gate import GateRefused, GateResult
 from bench.gate import gate as run_gate
@@ -678,14 +686,16 @@ def _pins(ws: Workspace) -> dict[str, Any]:
     return _read_json(ws.root / "toolchain" / "pins.json", "toolchain pins")
 
 
-def _real_rig(ws: Workspace, token_file: Path | None) -> Rig:
+def _real_rig(ws: Workspace, key: str) -> Rig:
     _require_benchmark_host()
     pins = _pins(ws)
     version = pins.get("claude_code")
     if not isinstance(version, str) or not version:
         raise CliError("toolchain pins.json lacks the pinned claude_code version")
-    token = read_token(token_file)
-    environ = {k: v for k, v in os.environ.items() if k != TOKEN_ENV} | {TOKEN_ENV: token}
+    # the real key (``key``) never reaches the container environ; it is held for the deferred
+    # ProxyFactory (the proxy-orchestration part). Until then the backend has no credential, so a
+    # real run still raises BackendError. ``key`` is intentionally unused in this part.
+    environ = {k: v for k, v in os.environ.items() if k != TOKEN_ENV}
     backend = DockerBackend(ws.root / "toolchain", ws.root / "templates", environ=environ)
     try:
         rows = load_dataset_rows(ws.root)
@@ -1383,6 +1393,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         _dry_preflight(ws)
     else:
         _require_benchmark_host()
+        refuse_credential_env(os.environ)  # real commands refuse a credential in the env (D2)
         _require_harness(ws)
         grader = _real_grader(ws)
         rows = load_dataset_rows(ws.root)
@@ -1446,20 +1457,26 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     dry = bool(args.dry_run)
+    key = ""
     if not dry:
+        # the write-nothing startup checks (D1 l.125-130), all before open_workspace writes
+        # workspace.json: host, then the credential environment, the state identity, and the key.
         _require_benchmark_host()
         if not args.stage:
             raise CliError("--stage is required (the whole pipeline runs only with --dry-run)")
         if not args.model:
             raise CliError("--model is required: the resolved model id the stage pins")
+        refuse_credential_env(os.environ)
+        require_real_state(os.environ)  # identity guard (same dir ws.account already resolves to)
+        key = read_key(args.key_file)
     ws = open_workspace(args, dry_run=dry)
     ws.bind_campaign(args.campaign)
     if not dry:
-        _load_frozen(ws, args.stage)  # refuse before any token or Docker use
+        _load_frozen(ws, args.stage)  # refuse before any Docker use
         _require_harness(ws)
         if args.stage == "confirmation" and not args.plan_only:
             _check_plan_file(ws, args.evidence_repo)
-        rig = _real_rig(ws, args.token_file)
+        rig = _real_rig(ws, key)
         return _run_stage(
             ws,
             args.stage,
@@ -1533,7 +1550,11 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_grade(args: argparse.Namespace) -> int:
     ws = open_workspace(args)
-    grader: Grader = DryGrader() if ws.dry_run else _real_grader(ws)
+    if ws.dry_run:
+        grader: Grader = DryGrader()
+    else:
+        refuse_credential_env(os.environ)  # real commands refuse a credential in the env (D2)
+        grader = _real_grader(ws)
     _require_harness(ws)
     _grade(ws, args.stage, grader)
     print(f"{args.stage}: graded")
@@ -1591,7 +1612,7 @@ def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--out", type=Path, help=f"the bench workspace (or ${OUT_ENV})")
     common.add_argument(
-        "--token-file", type=Path, help=f"0600 file with the OAuth token (or ${TOKEN_FILE_ENV})"
+        "--key-file", type=Path, help="0600 file with the dedicated Anthropic API key (real run)"
     )
     parser = argparse.ArgumentParser(prog="python -m bench", description="E4 benchmark (M5)")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1701,4 +1722,4 @@ def main(argv: list[str] | None = None) -> int:
     return code
 
 
-__all__ = ["CliError", "main", "read_token"]
+__all__ = ["CliError", "TOKEN_FILE_ENV", "main", "read_token"]
