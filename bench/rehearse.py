@@ -28,8 +28,8 @@ from typing import Any
 
 from bench import budget as bd
 from bench import pilot_verdict
-from bench.backends import DockerBackend, Runner, RunOutcome, RunRequest
-from bench.credentials import KEY_PREFIX
+from bench.backends import DockerBackend, Runner, RunOutcome, RunRequest, docker_client_env
+from bench.credentials import KEY_PREFIX, CliError
 from bench.leak import scan_for_key
 from bench.proxy import ProxyReport
 from bench.recover import recover_open_run
@@ -348,3 +348,55 @@ def run_check_mode(
         },
     )
     return arm_report
+
+
+# --- record mode and the container purge (D9 1000-1013, 971-972) --------------------------------
+
+
+def run_record_mode(result: ChildResult, *, workspace: Path, stage: str, arm: str) -> Path:
+    """Write the observed typed tools, content types, context edits and largest ``expanded`` a
+    record-mode run saw to ``W/rehearsal/observed-<stage>-<arm>.json`` (spec 1008-1009). Record
+    mode never counts as a pass, so no check file is written. Raises if the proxy saw nothing (it
+    was not in record mode)."""
+    report = result.outcome.proxy if result.outcome is not None else None
+    observed = report.observed if report is not None else None
+    if observed is None:
+        raise CliError("record mode produced no observations (the proxy was not in record mode)")
+    path = workspace / "rehearsal" / f"observed-{stage}-{arm}.json"
+    _write_json(
+        path,
+        {
+            "stage": stage,
+            "arm": arm,
+            "fields": sorted(observed.fields),
+            "tool_types": sorted(observed.tool_types),
+            "content_types": sorted(observed.content_types),
+            "context_edits": sorted(observed.context_edits),
+            "refused_models": sorted(observed.refused_models),
+            "largest_expanded": observed.largest_expanded,
+            "overflow": observed.overflow,
+        },
+    )
+    return path
+
+
+def _rehearsal_container_ids(runner: Runner) -> list[str]:
+    env = docker_client_env()
+    proc = runner(
+        ["docker", "ps", "-a", "--filter", "label=tsb.campaign=rehearsal", "--format", "{{.ID}}"],
+        env,
+        300.0,
+    )
+    return [line for line in proc.stdout.split() if line.strip()]
+
+
+def purge_rehearsal_containers(runner: Runner) -> None:
+    """Remove every leftover container of the ``rehearsal`` campaign and confirm none remains, else
+    refuse before anything is written (spec 971-972). Called before each arm, so an earlier failure
+    never affects a later rehearsal."""
+    env = docker_client_env()
+    ids = _rehearsal_container_ids(runner)
+    if ids:
+        runner(["docker", "rm", "-f", *ids], env, 300.0)
+    if _rehearsal_container_ids(runner):
+        raise CliError("rehearsal containers could not be confirmed gone; remove them and retry")

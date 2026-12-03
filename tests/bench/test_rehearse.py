@@ -239,3 +239,66 @@ def test_run_check_mode_fails_and_records_the_reason(tmp_path: Path) -> None:
     assert not report.passed and "1_api_key_source" in report.reasons
     doc = json.loads((tmp_path / "rehearsal" / "screening" / "baseline.json").read_text("utf-8"))
     assert doc["passed"] is False
+
+
+import subprocess  # noqa: E402
+
+from bench.proxy import Observed  # noqa: E402
+
+
+def _runner(outputs: list[str]):  # type: ignore[no-untyped-def]
+    it = iter(outputs)
+
+    def run(argv, env, timeout):  # type: ignore[no-untyped-def]
+        return subprocess.CompletedProcess(argv, 0, stdout=next(it, ""), stderr="")
+
+    return run
+
+
+def test_run_record_mode_writes_the_observed_file(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    obs = Observed(
+        fields=frozenset({"messages"}),
+        tool_types=frozenset({"custom", "web_search_20250305"}),
+        content_types=frozenset({"text"}),
+        context_edits=frozenset(),
+        refused_models=frozenset(),
+        largest_expanded=123,
+        overflow=False,
+    )
+    result = rehearse.ChildResult(
+        outcome=SimpleNamespace(proxy=SimpleNamespace(observed=obs)),  # type: ignore[arg-type]
+        recovered=False,
+        upstream_saw_key=True,
+    )
+    path = rehearse.run_record_mode(result, workspace=tmp_path, stage="screening", arm="baseline")
+    doc = json.loads(path.read_text("utf-8"))
+    assert doc["largest_expanded"] == 123
+    assert "web_search_20250305" in doc["tool_types"]
+    assert not (tmp_path / "rehearsal" / "screening" / "baseline.json").exists()  # never a pass
+
+
+def test_run_record_mode_requires_observations(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    result = rehearse.ChildResult(
+        outcome=SimpleNamespace(proxy=SimpleNamespace(observed=None)),  # type: ignore[arg-type]
+        recovered=False,
+        upstream_saw_key=True,
+    )
+    with pytest.raises(rehearse.CliError):
+        rehearse.run_record_mode(result, workspace=tmp_path, stage="screening", arm="baseline")
+
+
+def test_purge_rehearsal_containers_ok_when_none() -> None:
+    rehearse.purge_rehearsal_containers(_runner(["", ""]))  # ps(none), ps-confirm(none)
+
+
+def test_purge_rehearsal_containers_removes_then_confirms() -> None:
+    rehearse.purge_rehearsal_containers(_runner(["abc\n", "", ""]))  # ps, rm, ps-confirm(none)
+
+
+def test_purge_rehearsal_containers_refuses_if_remaining() -> None:
+    with pytest.raises(rehearse.CliError):
+        rehearse.purge_rehearsal_containers(_runner(["abc\n", "", "abc\n"]))  # still there
