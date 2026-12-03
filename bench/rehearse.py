@@ -20,10 +20,14 @@ import json
 import os
 import stat
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from bench import budget as bd
+from bench.backends import DockerBackend, Runner, RunOutcome, RunRequest
+from bench.recover import recover_open_run
+from bench.rehearse_fake import FakeUpstream
 
 # The bench source files whose bytes are inputs to the rehearsal id (spec 937-939). scheduler.py is
 # NOT hashed whole: its RunSettings values are passed as a scalar instead (spec 939 "the values of
@@ -179,3 +183,43 @@ def rehearsal_budget(
     budget.write(init)
     budget.write(authorise)
     return budget, bid
+
+
+# --- the child runner (recovery + one proxied run) (D9 991-997) ---------------------------------
+
+
+@dataclass
+class ChildResult:
+    """What a child runner reports back (spec 997). Carries no key: ``upstream_saw_key`` is a bool,
+    and the leak/surface evidence the checks read comes from the run dir and the outcome."""
+
+    outcome: RunOutcome | None
+    recovered: bool
+    upstream_saw_key: bool
+
+
+def run_child(
+    *,
+    budget: bd.Budget,
+    workspace: Path,
+    key: str,
+    backend: DockerBackend,
+    req: RunRequest,
+    runner: Runner,
+    upstream: FakeUpstream,
+    recover_only: bool = False,
+) -> ChildResult:
+    """One rehearsal child (spec 991): first recover any open run (a crash/kill left it open),
+    then — unless ``recover_only`` (the second child of check 6, spec 997) — one proxied
+    ``DockerBackend.run``. ``backend`` is already built with ``credential="proxy"`` and a
+    ``ProxyFactory`` pointed at ``upstream``; ``key`` is the real (fake) key, used by recovery's
+    scan and held nowhere else. Returns a key-free `ChildResult`."""
+    open_run = budget.view().open_run
+    recovered = False
+    if open_run is not None:
+        recover_open_run(budget, open_run, key=key, workspace=workspace, runner=runner)
+        recovered = True
+    if recover_only:
+        return ChildResult(None, recovered, upstream.saw_key(key))
+    outcome = backend.run(req)
+    return ChildResult(outcome, recovered, upstream.saw_key(key))
