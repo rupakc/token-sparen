@@ -43,6 +43,7 @@ REHEARSAL_SOURCES: tuple[str, ...] = (
     "prompt.md",
     "container/entry.sh",
     "rehearse.py",
+    "rehearse_fake.py",
 )
 
 _EXCLUDED_DIR_NAMES = frozenset({"__pycache__", ".git"})
