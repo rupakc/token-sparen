@@ -21,6 +21,9 @@ import os
 import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
+
+from bench import budget as bd
 
 # The bench source files whose bytes are inputs to the rehearsal id (spec 937-939). scheduler.py is
 # NOT hashed whole: its RunSettings values are passed as a scalar instead (spec 939 "the values of
@@ -121,3 +124,58 @@ def rehearsal_id(
     for line in sorted(lines):
         digest.update(line.encode("utf-8"))
     return digest.hexdigest()
+
+
+# --- the parent's temporary rehearsal budget (D9 973-978) ---------------------------------------
+
+REHEARSAL_CAMPAIGN = bd.REHEARSAL_SCOPE  # the campaign and the scope are both "rehearsal"
+REHEARSAL_TASK = "django__django-9296"
+
+
+def rehearsal_budget(
+    state_dir: Path,
+    *,
+    workspace: Path,
+    policy_sha256: str,
+    today: str,
+    max_reservation: int,
+) -> tuple[bd.Budget, str]:
+    """A fresh temporary budget state for one rehearsal arm (spec 973-978): a new journal with
+    ``host``/``init``/``authorise`` for the ``rehearsal`` scope — campaign ``rehearsal``, ``R = M``,
+    ``cap = 20 * M`` (``M`` is the applicable policy's ``max_reservation``), the policy hash,
+    today's date and fixed test attestations. The provider limit is set to the cap. The factory
+    writes ``run_open`` later; this writes none. Each call makes a fresh random budget id, so one
+    invocation (or arm) never affects another."""
+    budget = bd.Budget.create(state_dir)
+    bid = bd.new_id()
+    ws = str(workspace)
+    ws_sha = hashlib.sha256(ws.encode("utf-8")).hexdigest()
+    m = max_reservation
+
+    def init(_state: bd.State) -> dict[str, Any]:
+        return {
+            "kind": "init",
+            "budget_id": bid,
+            "campaign": REHEARSAL_CAMPAIGN,
+            "workspace": ws,
+            "workspace_sha256": ws_sha,
+        }
+
+    def authorise(_state: bd.State) -> dict[str, Any]:
+        return {
+            "kind": "authorise",
+            "budget_id": bid,
+            "scope": bd.REHEARSAL_SCOPE,
+            "cap": 20 * m,
+            "r": m,
+            "provider_limit": 20 * m,
+            "price_date": today,
+            "price_sha256": policy_sha256,
+            "policy_sha256": policy_sha256,
+            "global_inference": True,
+            "no_priority_tier": True,
+        }
+
+    budget.write(init)
+    budget.write(authorise)
+    return budget, bid

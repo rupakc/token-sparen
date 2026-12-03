@@ -97,3 +97,46 @@ def test_a_missing_source_raises(tmp_path: Path) -> None:
     kw["source_files"] = [("missing.py", bench / "missing.py")]
     with pytest.raises((OSError, ValueError)):
         rehearse.rehearsal_id(**kw)  # type: ignore[arg-type]
+
+
+# --- the parent's temporary rehearsal budget (spec 973-978) -------------------------------------
+
+
+def test_rehearsal_budget_authorises_the_rehearsal_scope(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    budget, bid = rehearse.rehearsal_budget(
+        state,
+        workspace=ws,
+        policy_sha256="a" * 64,
+        today="2026-12-03",
+        max_reservation=10**11,
+    )
+    view = budget.view()
+    campaign = view.campaigns[bid]
+    assert campaign.campaign == "rehearsal"
+    auth = campaign.authorised["rehearsal"]
+    assert int(auth["cap"]) == 20 * 10**11  # cap = 20 * M (spec 977)
+    assert int(auth["r"]) == 10**11  # R = M
+    assert view.open_run is None  # the factory writes run_open, not this
+
+
+def test_rehearsal_budget_is_isolated_per_call(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    b1, id1 = rehearse.rehearsal_budget(
+        tmp_path / "s1",
+        workspace=ws,
+        policy_sha256="a" * 64,
+        today="2026-12-03",
+        max_reservation=10**11,
+    )
+    b2, id2 = rehearse.rehearsal_budget(
+        tmp_path / "s2",
+        workspace=ws,
+        policy_sha256="a" * 64,
+        today="2026-12-03",
+        max_reservation=10**11,
+    )
+    assert id1 != id2  # a fresh random budget id per call (fresh state per arm)
