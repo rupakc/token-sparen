@@ -208,10 +208,15 @@ def test_report_has_no_private_paths_or_token(
         "contact a.person@example.org",
         "token " + token,
         "another sk-ant-oat01-" + "Z" * 20,
+        "a key sk-ant-api" + "A1b2C3d4" * 3,
     ):
         hits = scan(bad, **kw)
         assert hits, bad
         assert all(token not in h and "alice" not in h for h in hits)  # names, never values
+    # the API-key pattern is named, never the matched value
+    api_hits = scan("x sk-ant-api" + "Zz9_" * 3 + " y", **kw)
+    assert "Anthropic API key pattern" in api_hits
+    assert not any("Zz9_" in h for h in api_hits)
 
     # the generated artefacts are clean
     out = build(tmp_path)

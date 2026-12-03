@@ -65,6 +65,9 @@ PLAN_FIELDS = ("plugin_hash", "model", "claude_code_version")
 _PRICE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 _OAT = re.compile(r"sk-ant-oat[0-9A-Za-z_-]{8,}")
+# an Anthropic API key (D2): copied locally rather than importing bench.proxy for one regex; the
+# {8,} quantifier mirrors _OAT so the false-positive rate is as low
+_API = re.compile(r"sk-ant-api[A-Za-z0-9_-]{8,}", re.ASCII)
 _USERS_POSIX = "/" + "Users/"
 _USERS_WIN = "C:" + "\\" + "Users" + "\\"
 
@@ -142,6 +145,8 @@ def scan_private(text: str, *, home: Path, deny: Sequence[str], token: str | Non
         hits.append("OAuth token")
     if _OAT.search(text):
         hits.append("OAuth token pattern")
+    if _API.search(text):
+        hits.append("Anthropic API key pattern")
     return hits
 
 
