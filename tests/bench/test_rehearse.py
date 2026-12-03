@@ -302,3 +302,23 @@ def test_purge_rehearsal_containers_removes_then_confirms() -> None:
 def test_purge_rehearsal_containers_refuses_if_remaining() -> None:
     with pytest.raises(rehearse.CliError):
         rehearse.purge_rehearsal_containers(_runner(["abc\n", "", "abc\n"]))  # still there
+
+
+from bench import cli  # noqa: E402
+
+
+def test_proxy_rehearse_parser_accepts_the_args() -> None:
+    ns = cli.build_parser().parse_args(
+        ["proxy", "rehearse", "--stage", "screening", "--out", "/x", "--record", "--model", "m"]
+    )
+    assert ns.stage == "screening" and ns.record is True and ns.model == "m"
+
+
+def test_proxy_rehearse_record_needs_model(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli.main(["proxy", "rehearse", "--stage", "screening", "--record", "--out", "/x"])
+    assert rc == 2 and "model" in capsys.readouterr().err
+
+
+def test_proxy_rehearse_model_without_record_is_refused(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli.main(["proxy", "rehearse", "--stage", "screening", "--model", "m", "--out", "/x"])
+    assert rc == 2 and "record" in capsys.readouterr().err

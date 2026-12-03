@@ -1695,9 +1695,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("action", choices=("publish",))
     p.set_defaults(fn=cmd_anchors)
 
-    from bench import budget_cli
+    from bench import budget_cli, rehearse
 
     budget_cli.add_parser(sub, common)
+    rehearse.add_parser(sub, common)
     return parser
 
 

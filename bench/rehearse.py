@@ -400,3 +400,44 @@ def purge_rehearsal_containers(runner: Runner) -> None:
         runner(["docker", "rm", "-f", *ids], env, 300.0)
     if _rehearsal_container_ids(runner):
         raise CliError("rehearsal containers could not be confirmed gone; remove them and retry")
+
+
+# --- the `proxy rehearse` CLI (D9 966) ----------------------------------------------------------
+
+
+def add_parser(sub: Any, common: Any) -> None:
+    """Add the ``proxy`` command group and its ``rehearse`` verb (spec 966)."""
+    p = sub.add_parser("proxy", help="proxy commands (offline rehearsal)")
+    verbs = p.add_subparsers(dest="verb", required=True)
+    r = verbs.add_parser(
+        "rehearse", parents=[common], help="offline rehearsal, no key, no cost (R1)"
+    )
+    r.add_argument("--stage", required=True)
+    r.add_argument("--arm", help="one arm (default: every arm of the stage, in turn)")
+    r.add_argument("--record", action="store_true", help="record mode: observe tools/types")
+    r.add_argument("--model", help="record mode: the stage model id")
+    r.set_defaults(fn=cmd_rehearse)
+
+
+def cmd_rehearse(args: Any) -> int:
+    """``proxy rehearse``: the write-nothing refusals (spec 125-130, 962-964), then the per-arm
+    rehearsal. The per-arm run (real request, child subprocesses, real containers, checks 2/3/6) is
+    the owner-host integration; it is refused clearly until wired."""
+    from bench import cli
+
+    if args.record and not args.model:
+        raise CliError("--record needs --model ID (the stage model, record mode)")
+    if not args.record and args.model:
+        raise CliError("--model is for --record only")
+    ws = cli.open_workspace(args)
+    if ws.dry_run:
+        raise CliError("rehearsal is a real command; use a real --out workspace (not a dry one)")
+    cli._require_benchmark_host()  # macOS/Linux, before anything is written
+    return _rehearse_all(ws, args)
+
+
+def _rehearse_all(ws: Any, args: Any) -> int:
+    """The per-arm rehearsal loop (owner-host): image+disk check, then for each arm purge
+    containers, a fresh temp state, a child subprocess against the fake Messages API, the checks,
+    and the per-arm file. Not yet wired — it needs a real Docker host and the prepared workspace."""
+    raise CliError("the rehearsal run is the owner-host integration (prepared workspace + Docker)")
