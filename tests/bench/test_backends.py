@@ -1216,7 +1216,11 @@ def test_proxy_happy_path_mounts_the_token_not_the_key(tmp_path: Path, ok_host: 
     docker = FakeDocker(container=_proxy_ok)
     factory, budget, _ = _proxy_factory(tmp_path)
     out = _proxy_backend(tmp_path, docker, factory).run(_req(tmp_path))
-    assert out.status == ("ok", "success"), out.problems
+    # _proxy_ok writes a graded stream but drives no request to the (dead) upstream, so D6 row 7
+    # maps it to no_route; this test is about the mounted secret + teardown, which hold regardless.
+    # (The forwarding happy path is test_proxy_backend.py's forward-through-the-upstream test.)
+    assert out.status == ("infra_fail", "proxy") and out.d6 is not None
+    assert out.d6.proxy["proxy_reason"] == "no_route"
     argv, env, _ = docker.run_call()
     # the run TOKEN is mounted (tsb-run-…), never the real key; env points the agent at the proxy
     assert docker.secret_seen is not None and docker.secret_seen[0].startswith("tsb-run-")
@@ -1305,7 +1309,9 @@ def test_proxy_run_token_in_output_is_not_a_leak(tmp_path: Path, ok_host: None) 
     docker = FakeDocker(container=_plant_run_token)
     factory, budget, _ = _proxy_factory(tmp_path)
     out = _proxy_backend(tmp_path, docker, factory).run(_req(tmp_path))
-    assert out.status == ("ok", "success"), out.problems
+    # the run token in the output is NOT a leak: nothing retired, and the status is not a leak
+    # (no_route here because this fixture forwards nothing to the dead upstream).
+    assert out.status != ("infra_fail", "leak")
     assert budget.view().retired == frozenset()
 
 
@@ -1498,3 +1504,43 @@ def test_fake_backend_dry_run_touches_no_real_state(
     out = _fake_proxy("success").run(_req(tmp_path, tag="state"))
     assert out.proxy is not None
     assert list(root.iterdir()) == []
+
+
+# --- collect_outcome applies d6 for a proxy run (run-path, D6) -------------------------------
+def test_collect_outcome_proxy_cap_hit_is_budget_with_d6(tmp_path: Path) -> None:
+    req = _req(tmp_path)
+    req.run_dir.mkdir(parents=True, exist_ok=True)
+    _write_container_outputs(
+        req.run_dir, agent_exit=0, timed_out=False, stream=[STREAM[0], STREAM[2]], ts=False
+    )
+    report = _proxy_report(cap_hit=True, requests=1, successes=1, known=5550)
+    out = bk.collect_outcome(
+        req, started=0.0, wall_s=1.0, docker_exit=0, backstop_killed=False, oom_killed=False,
+        token="", proxy=report, prescanned=True, leaked=False,
+    )  # fmt: skip
+    assert out.status == ("agent_fail", "budget")  # D6 row 5: graded + cap_hit
+    assert out.d6 is not None and out.d6.proxy["cap_hit"] is True
+
+
+def test_collect_outcome_proxy_leak_records_d6(tmp_path: Path) -> None:
+    req = _req(tmp_path)
+    req.run_dir.mkdir(parents=True, exist_ok=True)
+    out = bk.collect_outcome(
+        req, started=0.0, wall_s=1.0, docker_exit=0, backstop_killed=False, oom_killed=False,
+        token="", proxy=_proxy_report(known=0), prescanned=True, leaked=True,
+    )  # fmt: skip
+    assert out.status == ("infra_fail", "leak")  # D6 row 1: a leak keeps S0
+    assert out.d6 is not None and out.d6.status == ("infra_fail", "leak")
+
+
+def test_collect_outcome_non_proxy_has_no_d6(tmp_path: Path) -> None:
+    req = _req(tmp_path)
+    req.run_dir.mkdir(parents=True, exist_ok=True)
+    _write_container_outputs(
+        req.run_dir, agent_exit=0, timed_out=False, stream=[STREAM[0], STREAM[2]], ts=False
+    )
+    out = bk.collect_outcome(
+        req, started=0.0, wall_s=1.0, docker_exit=0, backstop_killed=False, oom_killed=False,
+        token="",
+    )  # fmt: skip
+    assert out.d6 is None and out.status[0] == "ok"

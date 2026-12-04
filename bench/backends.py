@@ -75,6 +75,7 @@ from bench.leak import (
     token_from_env,
 )
 from bench.liveness import LIVENESS_PATHS, is_live
+from bench.outcomes import D6End, d6_outcome
 from bench.patch import PATCH_FILE, PatchError, extract_patch, git_runner, write_patch_file
 from bench.proxy import ProxyReport
 from bench.proxy_factory import (
@@ -193,6 +194,8 @@ class RunOutcome:
     # (the proxy's first, then the leak scan's, which the backend appends). None for non-proxy runs.
     proxy: ProxyReport | None = None
     stops: tuple[StopReason, ...] = ()
+    # the D6 mapping for a proxy run (status/run_cost/cost_source/proxy dict); None for non-proxy.
+    d6: D6End | None = None
 
 
 class Backend(Protocol):
@@ -460,16 +463,48 @@ def collect_outcome(
     quarantined) with ``proxy``/``stops`` and a ``leaked`` flag, so no second scan runs here."""
     run_dir, arm = req.run_dir, req.arm
     notes = list(problems or [])
+
+    def _outcome(
+        s0: RunStatus,
+        m: RunMetrics | None,
+        patch: str,
+        state_out_dir: Path | None,
+        *,
+        leaked_flag: bool = False,
+        unsafe_flag: bool = False,
+        bad_bookkeeping: bool = False,
+        live: bool = False,
+    ) -> RunOutcome:
+        """Build the `RunOutcome`. For a proxy run, apply the D6 mapping (`d6_outcome`) here where
+        every input is in scope; the D6 status becomes the run's final status (so promotion follows
+        it). A non-proxy run keeps ``s0`` and carries no `D6End`."""
+        if proxy is None:
+            final, d6end = s0, None
+        else:
+            d6end = d6_outcome(
+                s0,
+                proxy,
+                client_cost=run_cost(m) if m is not None else None,
+                leaked=leaked_flag,
+                backstop=backstop_killed,
+                unsafe=unsafe_flag,
+                bad_bookkeeping=bad_bookkeeping,
+                live=live,
+            )
+            final = d6end.status
+        out_state = state_out_dir if final[0] in ("ok", "agent_fail") else None
+        return RunOutcome(final, m, patch, out_state, wall_s, notes, proxy, stops, d6end)
+
     if prescanned:
         if leaked:
             notes.append("key or other credential found in the run outputs: run quarantined")
-            return RunOutcome(("infra_fail", "leak"), None, "", None, wall_s, notes, proxy, stops)
+            return _outcome(("infra_fail", "leak"), None, "", None, leaked_flag=True)
     else:
         hits = scan_for_token([run_dir], token)
         if hits:
             quarantine(run_dir, hits, token)
             notes.append("OAuth token found in the run outputs: run quarantined")
-            return RunOutcome(("infra_fail", "leak"), None, "", None, wall_s, notes, proxy, stops)
+            return _outcome(("infra_fail", "leak"), None, "", None, leaked_flag=True)
     if backstop_killed:
         notes.append(f"host backstop kill at timeout_s + {BACKSTOP_S} s")
     unsafe = audit_run_dir(run_dir)
@@ -482,7 +517,7 @@ def collect_outcome(
     except _UnsafeOutput as exc:
         bad: RunStatus = ("infra_fail", "docker" if backstop_killed or oom_killed else "load")
         notes.append(f"unsafe run outputs, nothing read: {exc}")
-        return RunOutcome(bad, None, "", None, wall_s, notes, proxy, stops)
+        return _outcome(bad, None, "", None, unsafe_flag=True)
     m: RunMetrics | None = None
     if stream_data is not None:
         # not splitlines(): JSON strings may hold raw U+0085, U+2028 and U+2029
@@ -511,18 +546,20 @@ def collect_outcome(
     notes += load_problems
     if oom_killed:
         notes.append("container OOM-killed")
+    bad_bk = False
     if status != ("infra_fail", "docker"):
         if not finished:
             status = ("infra_fail", "unknown")
             notes.append("run did not finish its bookkeeping (no exit.json or state-out)")
+            bad_bk = True
         elif exit_doc is not None and exit_doc.get("patch_exit") != 0:
             status = ("infra_fail", "unknown")
             notes.append("patch extraction failed or overran its time limit")
+            bad_bk = True
     patch = ""
     if not backstop_killed and patch_data is not None:
         patch = patch_data.decode("utf-8", "surrogateescape")
-    graded = status[0] in ("ok", "agent_fail")
-    return RunOutcome(status, m, patch, state_dir if graded else None, wall_s, notes, proxy, stops)
+    return _outcome(status, m, patch, state_dir, live=live, bad_bookkeeping=bad_bk)
 
 
 # --- fake ----------------------------------------------------------------------------------
