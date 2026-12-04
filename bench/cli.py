@@ -47,6 +47,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from bench import rehearse
 from bench import scheduler as sc
 from bench.anchors import (
     ANCHOR_KEYS,
@@ -65,7 +66,8 @@ from bench.anchors import (
 from bench.arms import load_arms
 from bench.backends import BackendError, DockerBackend, FakeBackend, ImageBackend, RunOutcome
 from bench.backends import RunRequest as _RunRequest
-from bench.budget import default_account_dir
+from bench.budget import Budget, default_account_dir
+from bench.budget_log import JournalError
 from bench.credentials import (
     CREDENTIAL_VARS,
     EXIT_USAGE,
@@ -94,7 +96,10 @@ from bench.isolation import IsolationError, check_workspace
 from bench.leak import TOKEN_ENV
 from bench.ledger import Ledger, LedgerError, RunKey, read_jsonl
 from bench.power import FlipModel, PowerPlan
+from bench.proxy import Upstream
+from bench.proxy_factory import ProxyFactory
 from bench.proxy_gate import HandOver
+from bench.proxy_policy import PolicyError, load_policy
 from bench.quota import (
     FIVE_HOURS_S,
     Account,
@@ -689,18 +694,38 @@ def _pins(ws: Workspace) -> dict[str, Any]:
     return _read_json(ws.root / "toolchain" / "pins.json", "toolchain pins")
 
 
-def _real_rig(ws: Workspace, key: str) -> Rig:
+def _real_rig(ws: Workspace, key: str, stage: str) -> Rig:
+    from bench import budget_cli  # lazy: budget_cli imports cli at module load
+
     _require_benchmark_host()
     pins = _pins(ws)
     version = pins.get("claude_code")
     if not isinstance(version, str) or not version:
         raise CliError("toolchain pins.json lacks the pinned claude_code version")
-    # the real key (``key``) never reaches the container environ; it is held for the deferred
-    # ProxyFactory (the proxy-orchestration part). Until then the backend has no credential, so a
-    # real run still raises BackendError. ``key`` is intentionally unused in this part. Strip all
-    # three credential variables (not only the OAuth one) as defense in depth, matching the grader.
+    # resolve the campaign's budget binding + the stage's resolved policy, and build the per-run
+    # proxy factory holding the real key. The key never reaches the container environ (the proxy
+    # mounts only the per-run token); all three credential vars are stripped as defense in depth.
+    budget = Budget(ws.account)
+    try:
+        state = budget.view()
+    except JournalError as exc:
+        raise CliError(f"the budget is not ready (run `budget init`/`authorise`): {exc}") from exc
+    campaign = budget_cli._campaign_for_workspace(state, ws)
+    if campaign is None:
+        raise CliError("this workspace has no budget campaign; run `budget init` first")
+    try:
+        policy = load_policy(budget_cli._policy_path(), stage)
+    except PolicyError as exc:
+        raise CliError(f"the proxy policy for {stage} is not ready: {exc}") from exc
+    factory = ProxyFactory(
+        key, budget, campaign.budget_id, stage, policy, state.salt, workspace=ws.root,
+        upstream=Upstream(),
+    )  # fmt: skip
     environ = {k: v for k, v in os.environ.items() if k not in CREDENTIAL_VARS}
-    backend = DockerBackend(ws.root / "toolchain", ws.root / "templates", environ=environ)
+    backend = DockerBackend(
+        ws.root / "toolchain", ws.root / "templates",
+        environ=environ, credential="proxy", factory=factory,
+    )  # fmt: skip
     try:
         rows = load_dataset_rows(ws.root)
     except PoolError as exc:
@@ -991,6 +1016,9 @@ def _run_stage(
             problems=rig.problems,
             account=ws.account,
             gold_ok=rig.gold_ok,
+            rehearsal_id=(
+                None if ws.dry_run else (lambda arm: rehearse.read_check_id(ws.root, stage, arm))
+            ),
         )
     except sc.SchedulerBusy as exc:
         raise CliError(f"{exc} (one scheduler per account)") from exc
@@ -1487,7 +1515,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         _require_harness(ws)
         if args.stage == "confirmation" and not args.plan_only:
             _check_plan_file(ws, args.evidence_repo)
-        rig = _real_rig(ws, key)
+        rig = _real_rig(ws, key, args.stage)
         return _run_stage(
             ws,
             args.stage,
