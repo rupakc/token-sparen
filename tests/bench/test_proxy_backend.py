@@ -54,7 +54,7 @@ def test_proxy_backend_forwards_through_the_upstream_then_tears_down(
         budget, bid = tb._proxy_journal(tmp_path)
         factory = pf.ProxyFactory(
             tb.PROXY_KEY, budget, bid, "smoke-screening", tp.check_policy(tmp_path),
-            budget.view().salt, workspace=tmp_path, rehearsal_id=tb.REHEARSAL,
+            budget.view().salt, workspace=tmp_path,
             upstream=px.Upstream(host="127.0.0.1", port=up.port, tls=False),
         )  # fmt: skip
         holder: dict[str, pf.ProxySession] = {}
@@ -72,7 +72,9 @@ def test_proxy_backend_forwards_through_the_upstream_then_tears_down(
             tb._proxy_ok(out, env)
 
         docker = tb.FakeDocker(container=container)
-        out = tb._proxy_backend(tmp_path, docker, factory).run(tb._req(tmp_path))
+        out = tb._proxy_backend(tmp_path, docker, factory).run(
+            tb._req(tmp_path, rehearsal_id=tb.REHEARSAL)
+        )
 
         assert out.status == ("ok", "success"), out.problems
         assert out.proxy is not None
@@ -106,7 +108,7 @@ def test_proxy_backend_crash_is_recovered(
 
     monkeypatch.setattr(bk, "close_run", boom)
     with pytest.raises(HandOver):
-        backend.run(tb._req(tmp_path))
+        backend.run(tb._req(tmp_path, rehearsal_id=tb.REHEARSAL))
     run_id = next(iter(budget.view().runs))
     assert not budget.view().runs[run_id].closed  # left open for recovery
 
@@ -131,7 +133,7 @@ def test_recover_bad_input_after_a_crash_changes_nothing(
 
     monkeypatch.setattr(bk, "close_run", boom)
     with pytest.raises(HandOver):
-        backend.run(tb._req(tmp_path))
+        backend.run(tb._req(tmp_path, rehearsal_id=tb.REHEARSAL))
     run_id = next(iter(budget.view().runs))
     monkeypatch.setattr(bk, "close_run", real_close)  # restore only close_run; keep ok_host
     with pytest.raises(rc.RecoveryRefused):  # a wrong key: recovery refuses, writes nothing

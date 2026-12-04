@@ -64,7 +64,6 @@ def _factory(
         policy,
         budget.view().salt,
         workspace=tmp_path,
-        rehearsal_id="a" * 64,
         upstream=px.Upstream(host="127.0.0.1", port=up.port, tls=False),
     )
 
@@ -108,7 +107,7 @@ def test_run_child_forwards_through_the_fake_and_reports_saw_key(
             workspace=tmp_path,
             key=tb.PROXY_KEY,
             backend=backend,
-            req=tb._req(tmp_path),
+            req=tb._req(tmp_path, rehearsal_id="a" * 64),
             runner=docker,
             upstream=up,
         )

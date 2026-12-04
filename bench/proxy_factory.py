@@ -48,6 +48,7 @@ class OpenReq:
     key_id: str  # the D9 logical path: campaign/stage/arm/seed/instance_id
     attempt: int
     run_dir: Path  # absolute; stored in ``run_open`` relative to the workspace
+    rehearsal_id: str  # per-arm (D9): the id of the arm's passing rehearsal check file, or "record"
 
 
 def _run(state: bd.State, run_id: str) -> bd.Run:
@@ -177,7 +178,6 @@ class ProxyFactory:
         policy: Policy,
         salt: str,
         workspace: Path,
-        rehearsal_id: str,
         *,
         upstream: Upstream | None = None,
     ) -> None:
@@ -188,7 +188,6 @@ class ProxyFactory:
         self._policy = policy
         self._salt = salt
         self._workspace = workspace
-        self._rehearsal_id = rehearsal_id
         self._upstream = upstream if upstream is not None else Upstream()
 
     def __repr__(self) -> str:  # never the key
@@ -217,7 +216,7 @@ class ProxyFactory:
                 "run_dir": run_dir,
                 "r": r,
                 "m": m,
-                "rehearsal_id": self._rehearsal_id,
+                "rehearsal_id": req.rehearsal_id,
                 "fingerprint": fingerprint,
             }
 

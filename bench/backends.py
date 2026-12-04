@@ -163,6 +163,7 @@ class RunRequest:
     campaign: str = "dry"  # container label and key (Task 7 `RunKey.campaign`)
     problem_statement: str = ""  # appended to `bench/prompt.md`
     max_budget_usd: float | None = None  # `--max-budget-usd` (the pilot only)
+    rehearsal_id: str = ""  # per-arm rehearsal id for a proxy run (filled by the scheduler); "" dry
 
     @property
     def key_id(self) -> str:
@@ -940,7 +941,12 @@ class DockerBackend:
         _prepare_run_dir(req.run_dir)
         assert self._factory is not None  # guaranteed for credential == "proxy" by __init__
         session = self._factory.open(
-            OpenReq(key_id=req.key_id, attempt=req.attempt, run_dir=req.run_dir)
+            OpenReq(
+                key_id=req.key_id,
+                attempt=req.attempt,
+                run_dir=req.run_dir,
+                rehearsal_id=req.rehearsal_id,
+            )
         )
         # The session is open: from here every path (including an exception) tears it down.
         return self._run_container_and_teardown(req, name, session)

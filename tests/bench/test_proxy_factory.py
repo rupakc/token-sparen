@@ -92,18 +92,21 @@ def _factory(tmp_path: Path, **kw: Any) -> tuple[pf.ProxyFactory, bd.Budget, str
         _policy(),
         SALT,
         workspace=tmp_path,
-        rehearsal_id=RE,
         upstream=UP,
     )
     return factory, budget, bid
 
 
 def _req(
-    tmp_path: Path, *, attempt: int = 1, key_id: str = "m5/screening/baseline/0/django__x"
+    tmp_path: Path,
+    *,
+    attempt: int = 1,
+    key_id: str = "m5/screening/baseline/0/django__x",
+    rehearsal_id: str = RE,
 ) -> pf.OpenReq:
     run_dir = tmp_path / "smoke" / "runs" / "screening" / "baseline" / f"a{attempt}"
     run_dir.mkdir(parents=True, exist_ok=True)
-    return pf.OpenReq(key_id=key_id, attempt=attempt, run_dir=run_dir)
+    return pf.OpenReq(key_id=key_id, attempt=attempt, run_dir=run_dir, rehearsal_id=rehearsal_id)
 
 
 def test_open_writes_run_open_with_distinct_key_id_and_fingerprint(tmp_path: Path) -> None:

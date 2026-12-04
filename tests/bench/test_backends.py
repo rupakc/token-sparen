@@ -66,6 +66,7 @@ def _req(
     timeout_s: int = 600,
     attempt: int = 1,
     tag: str = "r",
+    rehearsal_id: str = "a" * 64,  # = REHEARSAL (a valid 64-hex id); the api-key path ignores it
 ) -> bk.RunRequest:
     state_in = tmp_path / f"state-in-{tag}"
     state_in.mkdir(exist_ok=True)
@@ -84,6 +85,7 @@ def _req(
         attempt=attempt,
         campaign="c1",
         problem_statement="calc.total(n) misses n.",
+        rehearsal_id=rehearsal_id,
     )
 
 
@@ -1161,7 +1163,7 @@ def _proxy_factory(tmp_path: Path, **kw: Any) -> tuple[pf.ProxyFactory, bd.Budge
     budget, bid = _proxy_journal(tmp_path, **kw)
     factory = pf.ProxyFactory(
         PROXY_KEY, budget, bid, "smoke-screening", _proxy_policy(), budget.view().salt,
-        workspace=tmp_path, rehearsal_id=REHEARSAL, upstream=DEAD_UPSTREAM,
+        workspace=tmp_path, upstream=DEAD_UPSTREAM,
     )  # fmt: skip
     return factory, budget, bid
 
@@ -1405,7 +1407,9 @@ def test_proxy_watcher_kills_the_container_on_journal_failure(
     backend = _proxy_backend(tmp_path, docker, factory)
     run_dir = tmp_path / "runs" / "a1"
     run_dir.mkdir(parents=True)
-    session = factory.open(pf.OpenReq(key_id="k", attempt=1, run_dir=run_dir))
+    session = factory.open(
+        pf.OpenReq(key_id="k", attempt=1, run_dir=run_dir, rehearsal_id=REHEARSAL)
+    )
     try:
         session.failed.set()
         stop_watch = threading.Event()
