@@ -1525,12 +1525,15 @@ def test_collect_outcome_proxy_cap_hit_is_budget_with_d6(tmp_path: Path) -> None
 def test_collect_outcome_proxy_leak_records_d6(tmp_path: Path) -> None:
     req = _req(tmp_path)
     req.run_dir.mkdir(parents=True, exist_ok=True)
+    stops = (bk.StopReason("key_leak", fingerprint="abcd1234ef567890"),)
     out = bk.collect_outcome(
         req, started=0.0, wall_s=1.0, docker_exit=0, backstop_killed=False, oom_killed=False,
-        token="", proxy=_proxy_report(known=0), prescanned=True, leaked=True,
+        token="", proxy=_proxy_report(known=0), stops=stops, prescanned=True, leaked=True,
     )  # fmt: skip
     assert out.status == ("infra_fail", "leak")  # D6 row 1: a leak keeps S0
     assert out.d6 is not None and out.d6.status == ("infra_fail", "leak")
+    # end.proxy copies the full stop list (proxy + leak), so a normal leak is no journal mismatch
+    assert out.d6.proxy["stops"] == ["key_leak"]
 
 
 def test_collect_outcome_non_proxy_has_no_d6(tmp_path: Path) -> None:

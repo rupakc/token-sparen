@@ -94,11 +94,15 @@ def d6_outcome(
     unsafe: bool,
     bad_bookkeeping: bool,
     live: bool,
+    all_stops: tuple[str, ...] | None = None,
 ) -> D6End:
     """Assemble the D6 `end`-record fields for a proxy run: the `apply_d6` status/reason, the
     `proxy` object, and `run_cost`/`cost_source`. `client_cost` is the caller's `run_cost(m)` (a USD
     float or None). `run_cost` is `client_cost`, except a row-5 (`agent_fail/budget`) run whose
-    `client_cost` is null falls back to the known proxy charges in USD (`report.known / 1e6`)."""
+    `client_cost` is null falls back to the known proxy charges in USD (`report.known / 1e6`).
+    `all_stops` is the run's full stop list in journal order (the proxy's, then the leak scan's that
+    the backend appends); `end.proxy["stops"]` copies it so a normal leak never counts as a journal
+    mismatch (D1 line 83). When omitted, only the proxy's own stops are recorded."""
     status, reason = apply_d6(
         s0,
         report,
@@ -125,7 +129,7 @@ def d6_outcome(
         "estimated": report.estimated,
         "cap_hit": report.cap_hit,
         "cut_off": report.cut_off,
-        "stops": list(report.stops),
+        "stops": list(all_stops) if all_stops is not None else list(report.stops),
         "internal": "internal" in report.stops,
         "proxy_reason": reason,
     }

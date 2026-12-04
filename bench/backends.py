@@ -490,6 +490,7 @@ def collect_outcome(
                 unsafe=unsafe_flag,
                 bad_bookkeeping=bad_bookkeeping,
                 live=live,
+                all_stops=tuple(s.reason for s in stops),  # proxy + leak, so end.proxy copies it
             )
             final = d6end.status
         out_state = state_out_dir if final[0] in ("ok", "agent_fail") else None
