@@ -355,3 +355,35 @@ def test_write_json_makes_private_0700_dirs(tmp_path: Path) -> None:
 
         for d in (tmp_path / "rehearsal", tmp_path / "rehearsal" / "screening"):
             assert _stat.S_IMODE(d.stat().st_mode) == 0o700, d
+
+
+def test_read_check_id_returns_the_id_of_a_passing_file(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    rd = tmp_path / "run"
+    rd.mkdir()
+    (rd / "stream.jsonl").write_text(
+        json.dumps({"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}) + "\n",
+        encoding="utf-8",
+    )
+    (rd / "out.txt").write_text("clean", encoding="utf-8")
+    result = rehearse.ChildResult(
+        outcome=SimpleNamespace(proxy=_report()),  # type: ignore[arg-type]
+        recovered=False,
+        upstream_saw_key=True,
+    )
+    rehearse.run_check_mode(
+        result, run_dir=rd, key=CHECK_KEY, workspace=tmp_path,
+        stage="screening", arm="baseline", rehearsal_id="b" * 64,
+    )  # fmt: skip
+    assert rehearse.read_check_id(tmp_path, "screening", "baseline") == "b" * 64
+
+
+def test_read_check_id_refuses_absent_or_failed(tmp_path: Path) -> None:
+    with pytest.raises(rehearse.CliError, match="no passing rehearsal"):
+        rehearse.read_check_id(tmp_path, "screening", "baseline")
+    path = tmp_path / "rehearsal" / "screening" / "baseline.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"passed": False, "rehearsal_id": "c" * 64}), encoding="utf-8")
+    with pytest.raises(rehearse.CliError, match="did not pass"):
+        rehearse.read_check_id(tmp_path, "screening", "baseline")

@@ -299,6 +299,7 @@ class _Campaign:
         breaker_limit: int,
         gold_ok: Collection[str],
         one_sided_retries: int,
+        rehearsal_id: Callable[[str], str] | None = None,
     ) -> None:
         self.backend, self.ledger, self.arms, self.tasks = backend, ledger, arms, tasks
         self.workspace, self.frozen, self.grader = workspace, frozen, grader
@@ -307,6 +308,9 @@ class _Campaign:
         self.breaker = Breaker(breaker_limit)
         self._consecutive_rate = 0  # in-memory, per invocation (D7 rate handling)
         self.gold_ok, self.one_sided_retries = frozenset(gold_ok), one_sided_retries
+        # per-arm rehearsal-id resolver for a real proxy run (None for dry/non-proxy); the backend
+        # threads it into run_open via RunRequest.rehearsal_id.
+        self._rehearsal_id = rehearsal_id
         self.campaign = ledger.campaign
         self.stage = str(ledger.header["stage"])
         self.known = [
@@ -566,6 +570,7 @@ class _Campaign:
             attempt=attempt,
             campaign=self.campaign,
             problem_statement=self.problems.get(task.instance_id, ""),
+            rehearsal_id=self._rehearsal_id(key.arm) if self._rehearsal_id is not None else "",
         )
         plan_sha = self._plan_sha256(key)
         self.ledger.append(
@@ -678,6 +683,7 @@ def run_campaign(
     account: Path | None = None,
     gold_ok: Collection[str] = frozenset(),
     one_sided_retries: int = 1,
+    rehearsal_id: Callable[[str], str] | None = None,
 ) -> CampaignStatus:
     """Run (or resume) ``keys`` of the ledger's campaign stage; see the module docstring.
     Keys of another campaign or stage, or naming an unknown task or arm, are skipped and the
@@ -711,6 +717,7 @@ def run_campaign(
             breaker_limit=breaker_limit,
             gold_ok=gold_ok,
             one_sided_retries=one_sided_retries,
+            rehearsal_id=rehearsal_id,
         ).run()
     finally:
         with contextlib.suppress(Exception):

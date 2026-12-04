@@ -1095,3 +1095,15 @@ def test_during_run_handover_propagates(tmp_path: Path) -> None:
             ScriptBackend(plan=_raise(HandOver("journal failed mid-run"))),
             _keys(arms=("a",)),
         )
+
+
+def test_rehearsal_id_resolver_fills_the_request_per_arm(tmp_path: Path) -> None:
+    backend = ScriptBackend()
+    _run(tmp_path, backend, _keys(arms=("a",)), rehearsal_id=lambda arm: f"id-{arm}")
+    assert backend.calls and backend.calls[0].rehearsal_id == "id-a"
+
+
+def test_no_resolver_leaves_rehearsal_id_empty(tmp_path: Path) -> None:
+    backend = ScriptBackend()
+    _run(tmp_path, backend, _keys(arms=("a",)))
+    assert backend.calls and backend.calls[0].rehearsal_id == ""

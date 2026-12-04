@@ -461,3 +461,26 @@ def _rehearse_all(ws: Any, args: Any) -> int:
     containers, a fresh temp state, a child subprocess against the fake Messages API, the checks,
     and the per-arm file. Not yet wired — it needs a real Docker host and the prepared workspace."""
     raise CliError("the rehearsal run is the owner-host integration (prepared workspace + Docker)")
+
+
+def read_check_id(workspace: Path, stage: str, arm: str) -> str:
+    """The rehearsal id from the arm's passing check file ``W/rehearsal/<stage>/<arm>.json``
+    (spec 1016-1017), for the run/smoke per-arm gate. Refuses if the file is absent, unreadable or
+    its run did not pass. Staleness (recomputing the expected id) is the owner-host check, where the
+    toolchain/plugin are present; here it enforces presence + pass only."""
+    path = workspace / "rehearsal" / stage / f"{arm}.json"
+    if not path.is_file():
+        raise CliError(
+            f"no passing rehearsal for {stage}/{arm}; run `python -m bench proxy rehearse "
+            f"--stage {stage} --arm {arm}` first"
+        )
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CliError(f"the rehearsal file for {stage}/{arm} cannot be read ({exc})") from exc
+    if not (isinstance(doc, dict) and doc.get("passed") is True):
+        raise CliError(f"the rehearsal for {stage}/{arm} did not pass; fix the cause and re-run it")
+    rid = doc.get("rehearsal_id")
+    if not isinstance(rid, str) or not rid:
+        raise CliError(f"the rehearsal file for {stage}/{arm} has no rehearsal id")
+    return rid
