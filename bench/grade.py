@@ -230,6 +230,7 @@ class LocalSwebench:
         workspace: Path | None = None,
         environ: Mapping[str, str] | None = None,
         capper: Capper | None = None,
+        scan_key: str = "",
     ) -> None:
         self.venv, self.dataset, self.report_dir = venv, dataset, report_dir
         self.mode, self.workers, self.timeout_s = mode, workers, timeout_s
@@ -238,6 +239,7 @@ class LocalSwebench:
         self._environ = environ
         self.capper: Capper = capper if capper is not None else DockerMemoryCapper()
         self.last_reasons: dict[str, str] = {}
+        self.scan_key = scan_key  # E4: the real key to scan predictions for (D2 216-218); "" else
 
     def argv(self, preds: Path, run_id: str, instance_ids: Sequence[str]) -> list[str]:
         if self.mode == "swebench-pinned-arm64":
@@ -605,7 +607,11 @@ def _grade_runs(
             batch = {"kind": "batch", "stage": stage, "run_id": run_id, "instance_ids": ids}
             _append(path, [batch])
         preds = work / f"{run_id}.preds.jsonl"
-        write_predictions(((r.instance_id, arm, r.patch) for r in group), preds)
+        write_predictions(
+            ((r.instance_id, arm, r.patch) for r in group),
+            preds,
+            scan_key=getattr(grader, "scan_key", ""),
+        )
         verdicts = grader.grade(preds, run_id, ids)
         reasons: Mapping[str, str] = getattr(grader, "last_reasons", {}) or {}
         records = []

@@ -83,6 +83,7 @@ from bench.gate import GateRefused, GateResult
 from bench.gate import gate as run_gate
 from bench.grade import (
     Grader,
+    LeakInPredictions,
     LocalSwebench,
     grade_stage,
     grade_task,
@@ -143,6 +144,7 @@ DRY_FAILS = frozenset(
 _FIXED = re.compile(r"^\+.*range\(1, n \+ 1\)", re.M)  # the fake task's fix
 EXIT_ANCHORS = 11
 HANDOVER_EXIT = 13  # D1: a proxy run handed over to recovery (the run is left open)
+LEAK_EXIT = 8  # D2 216-218: the real key was found in a grader prediction
 _GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
 
 
@@ -677,7 +679,7 @@ def _dry_preflight(ws: Workspace) -> None:
     preflight(rows, DryGrader(), work=ws.grading)
 
 
-def _real_grader(ws: Workspace) -> LocalSwebench:
+def _real_grader(ws: Workspace, scan_key: str = "") -> LocalSwebench:
     mode, _version = load_grade_mode()
     try:
         rows = load_dataset_rows(ws.root)
@@ -687,7 +689,9 @@ def _real_grader(ws: Workspace) -> LocalSwebench:
     venv = ws.root / "grade-venv"
     if not (venv / "bin" / "python").exists():
         raise CliError("no grading venv (grade-venv): see docs/release/benchmark-runbook.md")
-    return LocalSwebench(venv, dataset, ws.grading / "reports", mode, workspace=ws.root)
+    return LocalSwebench(
+        venv, dataset, ws.grading / "reports", mode, workspace=ws.root, scan_key=scan_key
+    )
 
 
 def _pins(ws: Workspace) -> dict[str, Any]:
@@ -735,7 +739,7 @@ def _real_rig(ws: Workspace, key: str, stage: str) -> Rig:
     arms: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
     return Rig(
         backend=backend,
-        grader=_real_grader(ws),
+        grader=_real_grader(ws, key),
         clock=time.time,
         sleep=time.sleep,
         tasks={t.instance_id: t for t in pool},
@@ -1022,6 +1026,10 @@ def _run_stage(
         )
     except sc.SchedulerBusy as exc:
         raise CliError(f"{exc} (one scheduler per account)") from exc
+    except LeakInPredictions:
+        # D2 216-218: the real key reached a grader prediction; nothing published, exit 8.
+        print(f"{stage}: the real key was found in a prediction; grading stopped", file=sys.stderr)
+        return LEAK_EXIT
     except HandOver as exc:
         # D1 (114,117): a hand-over leaves the run open for `budget recover`; it writes no durable
         # stop and no pause, and exits 13. Every restart is an owner action.
