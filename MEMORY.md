@@ -2114,3 +2114,26 @@ and the two new issues they found.
   pre-check, and checks 2 (host.docker.internal), 3 (real multi-turn streaming) and 6 (SIGKILL
   recovery) — these need Docker + a prepared workspace. So `proxy rehearse` is code-complete to the
   CI boundary; the real rehearsal run is owner-host (like the paid run).
+- 2026-12-04 E4 run-path wiring implemented: `bench run` now goes through the budget + per-run
+  proxy. `_real_rig(ws, key, stage)` opens `Budget(ws.account)`, resolves the campaign binding, loads
+  the stage's resolved policy, and builds `DockerBackend(credential="proxy", factory=ProxyFactory(...))`
+  holding the real key (never in the container; all three credential vars stripped). The rehearsal id
+  is per-arm: moved from `ProxyFactory.__init__` to `OpenReq`/`RunRequest`; `_run_stage` resolves
+  every arm's passing-rehearsal id ONCE up front (`rehearse.read_check_id`, fail-fast, no spend) and
+  the scheduler fills `RunRequest.rehearsal_id`. `collect_outcome` applies `d6_outcome` in the backend
+  (the D6 status is the run's final status; `RunOutcome.d6`); `_record` writes `end.proxy`/
+  `cost_source`/`run_cost`, and `end.proxy["stops"]` copies the full proxy+leak stop list (D1 l.83).
+  Exit codes: a funds-short `run_open` → `paused_budget` (3); a hand-over (run_open or during-run
+  `HandOver`) → 13, no durable stop/pause; a real key in a grader prediction → `LeakInPredictions` →
+  8 (`write_predictions` `scan_key` → `scan_for_key`, threaded via `_real_grader(ws, key)` →
+  `LocalSwebench.scan_key`); a non-funds `run_open` refusal (stage-not-fixed etc.) → `CliError`
+  (usage 2). The generic leak `PATTERN` was NOT broadened to `sk-ant-api` (P8 contract: `scan_for_token`
+  must not flag api keys; value-based `scan_for_key` + publication `report._API` cover them).
+  Plan `docs/plans/2026-12-03-e4-run-path.md` (2 cold-review rounds). Full gate green (5886 passed),
+  drift-check clean (1 fix: end.proxy.stops), code-review (3 lazy-rehearsal findings fixed by the
+  up-front resolution). **Deferred to the durable-stop/pause + reconcile part (NOT yet wired):** the
+  breaker does not exempt `billing` (D6 l.729; `BREAKER_EXEMPT` is rate/disk only), and a scope
+  `cut_off` does not yet map to `paused_budget` (D6 l.650) — both currently flow as `infra_fail/billing`
+  with no `_Stop("stopped_*")`; pick these up with the durable `stopped_budget/stopped_proxy/
+  stopped_billing` producers. Owner-gating unchanged (key, Console limit, attestations, freeze tag,
+  policy stage sections, a passing rehearsal on the owner's host).
