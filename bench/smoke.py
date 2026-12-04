@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from bench.backends import RunOutcome
+from bench.budget import State
+from bench.credentials import CliError
 
 # The two measured arms whose smoke cost must be comparable (spec 1059); competitors report-only.
 MEASURED_ARMS = frozenset({"baseline", "token-sparen"})
@@ -65,3 +67,44 @@ def smoke_clean(
         if mismatch is not None:
             reasons.append(mismatch)
     return (not reasons, reasons)
+
+
+def smoke_attempt(
+    state: State,
+    *,
+    budget_id: str,
+    key_id: str,
+    rehearsal_id: str,
+    is_baseline: bool,
+    owner_approved_baseline: bool,
+    owner_approved_retry: bool,
+) -> int:
+    """The attempt number ``n`` for a new smoke, after the gate (spec 1046-1053). ``n`` is 1 plus
+    the ``run_open`` records with this key id over all rehearsal ids, so run directories and
+    container names never repeat. Raises :class:`CliError` when the smoke is not allowed: a clean
+    smoke already exists for this rehearsal id (no more are needed); a stop on the campaign is
+    uncleared; this (stage, arm, rehearsal id) already has three attempts; a retry (the 2nd or 3rd
+    attempt for the id) lacks ``owner_approved_retry``; or a non-baseline arm's first smoke lacks
+    ``owner_approved_baseline``."""
+    runs = state.runs
+    all_n = sum(1 for r in runs.values() if r.key_id == key_id)
+    same_id = sum(1 for r in runs.values() if r.key_id == key_id and r.rehearsal_id == rehearsal_id)
+    has_clean = any(
+        sr["clean"]
+        and sr["rehearsal_id"] == rehearsal_id
+        and (run := runs.get(rid)) is not None
+        and run.key_id == key_id
+        for rid, sr in state.smoke_results.items()
+    )
+    campaign = state.campaigns.get(budget_id)
+    if has_clean:
+        raise CliError("there is already a clean smoke for this rehearsal id")
+    if campaign is not None and campaign.uncleared:
+        raise CliError("a stop must be cleared before another smoke")
+    if same_id >= 3:
+        raise CliError("this (stage, arm, rehearsal id) already has three attempts")
+    if same_id >= 1 and not owner_approved_retry:
+        raise CliError("a retry (the 2nd or 3rd attempt) needs --owner-approved-retry")
+    if same_id == 0 and not is_baseline and not owner_approved_baseline:
+        raise CliError("a non-baseline arm's first smoke needs --owner-approved-baseline")
+    return all_n + 1
