@@ -363,7 +363,8 @@ def test_read_check_id_returns_the_id_of_a_passing_file(tmp_path: Path) -> None:
     rd = tmp_path / "run"
     rd.mkdir()
     (rd / "stream.jsonl").write_text(
-        json.dumps({"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}) + "\n",
+        json.dumps({"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"})
+        + "\n",
         encoding="utf-8",
     )
     (rd / "out.txt").write_text("clean", encoding="utf-8")
