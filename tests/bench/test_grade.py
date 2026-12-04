@@ -821,3 +821,17 @@ def test_live_gold_grading(tmp_path: Path) -> None:  # pragma: no cover - needs 
     local = gr.LocalSwebench(Path(venv), dataset, tmp_path / "rep", mode, workspace=tmp_path)
     out = gr.preflight(rows, local, work=tmp_path / "pf")
     assert set(out.values()) == {"ok"}
+
+
+def test_predictions_scanned_for_the_real_api_key(tmp_path: Path) -> None:
+    """D2 216-218: the grade-time scan catches the real (api) key in a prediction -> exit 8."""
+    key = "sk-ant-api03-" + "Aa0_" * 12
+    path = tmp_path / "preds.jsonl"
+    leaky = [(DJANGO, "baseline", f"+api = '{key}'\n")]
+    with pytest.raises(gr.LeakInPredictions) as err:
+        gr.write_predictions(leaky, path, environ={}, scan_key=key)
+    assert key not in str(err.value)  # never named
+    assert not path.exists()
+    # a clean prediction writes fine even with scan_key set
+    gr.write_predictions([(DJANGO, "baseline", "clean diff\n")], path, environ={}, scan_key=key)
+    assert path.exists()

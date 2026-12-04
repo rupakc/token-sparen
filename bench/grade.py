@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, get_args
 
 from bench.credentials import CREDENTIAL_VARS
-from bench.leak import scan_for_token, token_from_env
+from bench.leak import scan_for_key, scan_for_token, token_from_env
 from bench.ledger import (
     CHAIN_FIELD,
     GENESIS,
@@ -184,10 +184,12 @@ def write_predictions(
     path: Path,
     *,
     environ: Mapping[str, str] | None = None,
+    scan_key: str = "",
 ) -> None:
     """Write swebench predictions ``(instance_id, model_name_or_path, model_patch)`` to
-    ``path`` (0600 jsonl). The file is scanned for the OAuth token before it is put in place;
-    a hit deletes it and raises `LeakInPredictions` (the token is never named)."""
+    ``path`` (0600 jsonl). The file is scanned for the OAuth token (and, for an E4 real run, the
+    real ``scan_key`` by value — D2 216-218) before it is put in place; a hit deletes it and raises
+    `LeakInPredictions` (the credential is never named)."""
     data = "".join(
         json.dumps({"instance_id": i, "model_name_or_path": m, "model_patch": p}) + "\n"
         for i, m, p in rows
@@ -198,6 +200,9 @@ def write_predictions(
     if hits:
         tmp.unlink(missing_ok=True)
         raise LeakInPredictions("a prediction holds an OAuth token; nothing was written")
+    if scan_key and scan_for_key([tmp], scan_key).hits:
+        tmp.unlink(missing_ok=True)
+        raise LeakInPredictions("a prediction holds the API key; nothing was written")
     os.replace(tmp, path)
 
 
