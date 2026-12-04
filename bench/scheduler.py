@@ -76,6 +76,8 @@ from bench.budget import AccountBusy, account_lock, default_account_dir
 from bench.classify import RunStatus
 from bench.freeze import FrozenPlugin, FrozenPluginChanged, verify
 from bench.ledger import GRADED, Ledger, LedgerError, RunKey, sha256_text
+from bench.proxy_factory import RunNotOpened
+from bench.proxy_gate import HandOver
 from bench.streamjson import run_cost
 from bench.tasks import Task
 from token_sparen.store.jsonstore import locked
@@ -584,9 +586,19 @@ class _Campaign:
             except FrozenPluginChanged as exc:
                 self._pause("plugin_changed", detail=str(exc)[:500])
                 raise _Stop("plugin_changed") from exc
+            except RunNotOpened as exc:
+                # D7: run_open refused. Too little left -> paused_budget (exit 3), a pause record;
+                # a journal/sync failure -> hand over (exit 13) via the no-write HandOver path.
+                if exc.handover:
+                    raise HandOver(str(exc)) from exc
+                self._pause("budget", key=key.id)
+                raise _Stop("paused_budget") from exc
             except BackendError as exc:
                 problem = f"backend refused the run: {exc}"[:500]
                 outcome = RunOutcome(("infra_fail", "docker"), None, "", None, 0.0, [problem])
+        # A during-run HandOver (journal failure / unconfirmable removal / stop-sync failure) is not
+        # caught here: it propagates to the CLI, which exits 13, leaving the run open for recovery
+        # (spec D1 114,117 — no durable stop, no pause).
         self._record(key, task, arm, attempt, run_dir, outcome)
 
     def _record(
@@ -620,6 +632,10 @@ class _Campaign:
         plan_sha = self._plan_sha256(key)
         if plan_sha:
             end["plan_sha256"] = plan_sha
+        if out.d6 is not None:  # a proxy run: record the D6 proxy object + cost (status is D6's)
+            end["proxy"] = out.d6.proxy
+            end["cost_source"] = out.d6.cost_source
+            end["run_cost"] = out.d6.run_cost
         self.ledger.append(end)  # the commit point of the run
         if graded and arm.state == "stream" and out.state_out is not None:
             self._promote(key, end)

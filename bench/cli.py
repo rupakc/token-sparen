@@ -94,6 +94,7 @@ from bench.isolation import IsolationError, check_workspace
 from bench.leak import TOKEN_ENV
 from bench.ledger import Ledger, LedgerError, RunKey, read_jsonl
 from bench.power import FlipModel, PowerPlan
+from bench.proxy_gate import HandOver
 from bench.quota import (
     FIVE_HOURS_S,
     Account,
@@ -136,6 +137,7 @@ DRY_FAILS = frozenset(
 )
 _FIXED = re.compile(r"^\+.*range\(1, n \+ 1\)", re.M)  # the fake task's fix
 EXIT_ANCHORS = 11
+HANDOVER_EXIT = 13  # D1: a proxy run handed over to recovery (the run is left open)
 _GIT_REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
 
 
@@ -992,6 +994,11 @@ def _run_stage(
         )
     except sc.SchedulerBusy as exc:
         raise CliError(f"{exc} (one scheduler per account)") from exc
+    except HandOver as exc:
+        # D1 (114,117): a hand-over leaves the run open for `budget recover`; it writes no durable
+        # stop and no pause, and exits 13. Every restart is an owner action.
+        print(f"{stage}: handed over for recovery; the run is left open ({exc})", file=sys.stderr)
+        return HANDOVER_EXIT
     finally:
         if rig.virtual is not None:
             rig.virtual.save()

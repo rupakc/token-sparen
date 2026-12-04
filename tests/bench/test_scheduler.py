@@ -1040,3 +1040,58 @@ def test_pace_allows_blocks_a_full_window() -> None:
     assert sc.pace_allows(3, 1, now=1000.0, t0=1000.0) is True  # 4 <= 4 -> fits
     assert sc.pace_allows(4, 0, now=1000.0, t0=1000.0) is True  # nothing new to run
     assert sc.pace_allows(8, 1, now=1000.0 + sc.FIVE_HOURS_S, t0=1000.0) is False  # window 1 cap 8
+
+
+# --- run-path: the D6 end fields, and run_open refusal / hand-over (D5/D6/D7) ----------------
+from bench.proxy_factory import RunNotOpened  # noqa: E402
+from bench.proxy_gate import HandOver  # noqa: E402
+
+
+def _raise(exc: BaseException) -> Callable[[bk.RunRequest], str]:
+    def plan(_req: bk.RunRequest) -> str:
+        raise exc
+
+    return plan
+
+
+def test_proxy_end_record_carries_the_d6_fields(tmp_path: Path) -> None:
+    report = {"requests": 1, "known": 5550, "proxy_reason": None}
+    d6 = bk.D6End(status=("ok", "success"), run_cost=0.5, cost_source="client", proxy=report)
+
+    def plan(req: bk.RunRequest) -> bk.RunOutcome:
+        return bk.RunOutcome(
+            ("ok", "success"),
+            RunMetrics(model="m", claude_code_version="9.9.9"),
+            "patch\n",
+            req.run_dir / "state-out",
+            1.5,
+            [],
+            d6=d6,
+        )
+
+    led = _ledger(tmp_path)
+    _run(tmp_path, ScriptBackend(plan=plan), _keys(arms=("a",)), led=led)
+    ends = [r for r in led.records() if r["kind"] == "end"]
+    assert ends and ends[0]["proxy"] == report
+    assert ends[0]["cost_source"] == "client" and ends[0]["run_cost"] == 0.5
+
+
+def test_run_open_funds_short_is_paused_budget(tmp_path: Path) -> None:
+    backend = ScriptBackend(plan=_raise(RunNotOpened("too little left", paused_budget=True)))
+    status = _run(tmp_path, backend, _keys(arms=("a",)))
+    assert status == "paused_budget"
+
+
+def test_run_open_journal_failure_hands_over(tmp_path: Path) -> None:
+    backend = ScriptBackend(plan=_raise(RunNotOpened("journal failure", handover=True)))
+    with pytest.raises(HandOver):
+        _run(tmp_path, backend, _keys(arms=("a",)))
+
+
+def test_during_run_handover_propagates(tmp_path: Path) -> None:
+    with pytest.raises(HandOver):
+        _run(
+            tmp_path,
+            ScriptBackend(plan=_raise(HandOver("journal failed mid-run"))),
+            _keys(arms=("a",)),
+        )
