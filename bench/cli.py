@@ -1003,6 +1003,18 @@ def _run_stage(
     def sleep(seconds: float) -> None:
         heartbeat_sleep(seconds, rig.sleep, beat)
 
+    # Resolve every arm's rehearsal id ONCE, before any run_open spends: a missing or failed
+    # rehearsal for any arm fails fast here with no spend (a real run only; a dry run has none).
+    # The resolver is then a constant dict lookup, so it never re-reads the file or raises
+    # mid-campaign (after other arms have already been billed).
+    rehearsal_ids = (
+        None if ws.dry_run else {a: rehearse.read_check_id(ws.root, stage, a) for a in arms}
+    )
+
+    def _rehearsal(arm: str) -> str:
+        assert rehearsal_ids is not None
+        return rehearsal_ids[arm]
+
     try:
         status = sc.run_campaign(
             keys,
@@ -1020,9 +1032,7 @@ def _run_stage(
             problems=rig.problems,
             account=ws.account,
             gold_ok=rig.gold_ok,
-            rehearsal_id=(
-                None if ws.dry_run else (lambda arm: rehearse.read_check_id(ws.root, stage, arm))
-            ),
+            rehearsal_id=None if rehearsal_ids is None else _rehearsal,
         )
     except sc.SchedulerBusy as exc:
         raise CliError(f"{exc} (one scheduler per account)") from exc
