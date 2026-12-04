@@ -98,7 +98,7 @@ from bench.leak import TOKEN_ENV
 from bench.ledger import Ledger, LedgerError, RunKey, read_jsonl
 from bench.power import FlipModel, PowerPlan
 from bench.proxy import Upstream
-from bench.proxy_factory import ProxyFactory
+from bench.proxy_factory import ProxyFactory, RunNotOpened
 from bench.proxy_gate import HandOver
 from bench.proxy_policy import PolicyError, load_policy
 from bench.quota import (
@@ -1026,6 +1026,11 @@ def _run_stage(
         )
     except sc.SchedulerBusy as exc:
         raise CliError(f"{exc} (one scheduler per account)") from exc
+    except RunNotOpened as exc:
+        # a non-funds, non-hand-over run_open refusal (stage not fixed, ended, stopped, a rule):
+        # a setup/state error the owner must fix (funds -> paused_budget and hand-over -> 13 are
+        # handled in the scheduler).
+        raise CliError(f"run_open refused: {exc}") from exc
     except LeakInPredictions:
         # D2 216-218: the real key reached a grader prediction; nothing published, exit 8.
         print(f"{stage}: the real key was found in a prediction; grading stopped", file=sys.stderr)

@@ -593,11 +593,15 @@ class _Campaign:
                 raise _Stop("plugin_changed") from exc
             except RunNotOpened as exc:
                 # D7: run_open refused. Too little left -> paused_budget (exit 3), a pause record;
-                # a journal/sync failure -> hand over (exit 13) via the no-write HandOver path.
+                # a journal/sync failure -> hand over (exit 13) via the no-write HandOver path; any
+                # other refusal (stage not fixed, ended, stopped, retired, a rule) is a config/state
+                # error that propagates to the CLI as a clear refusal (not a budget pause).
                 if exc.handover:
                     raise HandOver(str(exc)) from exc
-                self._pause("budget", key=key.id)
-                raise _Stop("paused_budget") from exc
+                if exc.paused_budget:
+                    self._pause("budget", key=key.id)
+                    raise _Stop("paused_budget") from exc
+                raise
             except BackendError as exc:
                 problem = f"backend refused the run: {exc}"[:500]
                 outcome = RunOutcome(("infra_fail", "docker"), None, "", None, 0.0, [problem])
