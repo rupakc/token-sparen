@@ -246,3 +246,72 @@ run-path has pinned the journal shape this plan must read.
 
 Deletion coverage (Task 5) was confirmed adequate. The quota.py deletion itself can only happen once
 `stages`/`cli` stop importing it, i.e. as part of this reworked part.
+
+---
+
+## Round-1 resolutions — UNBLOCKED 2026-12-04 (run-path landed; AUTHORITATIVE, supersede the parked task bodies)
+
+Run-path is on main (dfa50eb): the screening-scope journal this plan's real projection reads is now
+written (`run_open`/`settle` per arm, `key_id = campaign/stage/arm/seed/instance_id`). Concrete
+resolutions for the parked findings; implement after one cold re-review.
+
+- **F1 feasibility scope:** `power`'s fit test uses the **CONFIRMATION** scope's `cap`/`r`
+  (`budget.view().campaigns[bid].authorised["confirmation"]`), not screening's. `M` is the per-run
+  reserve = the confirmation policy's `max_reservation` (`load_policy(policy_path,
+  "confirmation").max_reservation`), obtained before any confirmation run. Screening supplies only
+  the per-task charge (F2).
+- **F2 per-arm cost projection:** `charge_per_task(arm) = Σ(known+estimated of that arm's screening
+  runs) / screening_task_count`, reading `budget.view().runs` filtered to the runs whose
+  `key_id.split("/")[1] == "screening"`, grouped by `arm = key_id.split("/")[2]` (the run-path
+  key_id encoding, pinned). `projection_micro = ceil(model_factor × 1.5 × Σ_arms(charge_per_task(arm)
+  × planned_tasks))`, recomputed as each optional arm is admitted. NOT `Campaign.spent` (per-scope
+  only). A `CostProjection` carries the per-arm charges (a mapping), not a scalar.
+- **F3 model_factor:** largest per-token-class ratio of the confirmation model's current price
+  (`streamjson.PRICE_TABLE`) over screening's `stage_fixed.prices` (the screening `stage_fixed`
+  record's `prices`), dearest confirmation rate / cheapest non-zero screening rate, floored at 1. Its
+  own helper `model_factor(confirmation_model, screening_prices) -> float`.
+- **F4 journal dependency:** satisfied — run-path writes it. Tests seed a screening journal
+  (init/authorise/stage_fixed/run_open/settle) via the budget engine; a `power` with an empty
+  screening journal refuses (screening must have run; the existing `screening_last_end` freshness
+  check already gates this).
+- **F5 import cycle:** `stages` imports `power`, so the feasibility/admission logic lives in
+  **`stages`** (not `power.py`): `CostProjection`, `weeks_at_pace`, and a `fits(projection_micro, *,
+  r, m, cap) -> bool`. `power_step` (cli) orchestrates: reads the journal + builds the projection +
+  calls the stages feasibility. No `from bench.stages import` in `power.py`.
+- **F6 admission rewrite:** `stages._limits`/`fits`/`plan_confirmation`/`confirmation_spec` are
+  retyped from `QuotaProjection` to `CostProjection` + the budget-derived per-arm charges; optional
+  arms join only while `fits` (cost) and `weeks_at_pace <= WEEKS` (pace) and disk all hold. New
+  signatures take `CostProjection` + cap/r/m. `tests/bench/test_stages.py` (`quota=`/`ROOMY_QUOTA`/
+  `fits(...)`) is rewritten to the cost model.
+- **F7 cap_increases:** DEFER to the durable-stop/reconcile part with the other confirmation
+  `authorise`-history items — state the deferral in `e4.json` (not needed for the first `power`).
+  Add only `power_runs` + `power_history_sha256` now (F8).
+- **F8 report threading:** `report_step` (which has the workspace) computes `power_runs` =
+  `power-history.jsonl` line count and `power_history_sha256`, and folds them into the `power`
+  mapping it already passes to `build_report` — no new `build_report` param.
+- **Minors:** the only projection consumer of `_calibration` is `power_step`; `cmd_calibrate` is
+  ~1417-1457; drop the `quota` block from the dry `_calibration` write; restructure the shared
+  `calibrate` parser loop to keep only the two disk args; `power_step`'s `quota.weeks_needed(...)`
+  (~1106) becomes `weeks_at_pace`. `scheduler.FIVE_HOURS_S`/`anchors.RUN_CAP` for the pace horizon.
+
+---
+
+## RE-PARKED 2026-12-04 (round-2 re-review): blocked on the stage_fixed writer, not just run-path
+
+The round-2 re-review confirmed F1/F5/F7/F8 and the per-arm charge NUMERATOR (run-path writes
+`run_open`/`settle` per arm). BUT the real projection also needs the screening `stage_fixed` record's
+`prices` (the model-factor screening side, spec 842-845) and its header key-set (the per-task
+DENOMINATOR, spec 835) — and **no command writes `stage_fixed`** yet (only the run-path integration
+TEST helper seeds `prices: {}`). Per spec 393/404 `stage_fixed` is written at screening's first
+`run`; run-path DEFERRED that. And `stage_fixed`'s own R>=5x check (D5 448) needs clean **smoke**
+charges. So the real order is **smoke (D9c) → stage_fixed (D5) → projection**. Settle before coding
+projection: (1) `stage_fixed.prices` exact schema (likely `{model_id: asdict(ModelPrice)}` like
+`budget_cli._price_sha256`) + which command writes it; (2) the denominator = distinct screening
+tasks vs the header key-set cardinality; (3) `CostProjection` is PER-ARM (mapping arm→charge +
+model_factor + a `micros(arms, planned_tasks)` method — the scalar Task-1 body is superseded, its
+`micros(10)==30000` test replaced); (4) concrete new signatures for `_limits`/`fits`/
+`plan_confirmation`/`confirmation_spec` (fits takes the CostProjection + cap/r/m; plan_confirmation
+recomputes the projection per trial arm-set); (5) the confirmation model id for the PRICE_TABLE
+lookup = `load_policy(policy_path, "confirmation").model`. Minors 6-12 (empty-journal guard, filter
+on `Run.scope`, stale scalar bodies, history-append trigger fields, dry per-arm charge, the
+anchors.RUN_CAP module import, F8 nesting) settle during implementation.
