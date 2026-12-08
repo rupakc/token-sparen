@@ -35,6 +35,7 @@ from bench.power import FlipModel, PowerPlan, PowerVerdict
 from bench.quota import QuotaPolicy
 from bench.scheduler import DISK_FLOOR_GB
 from bench.stats import GATE_SEED, MARGIN, Estimate, Exclusion, Summary, summarise_ledger
+from bench.streamjson import ModelPrice
 from bench.tasks import Task, extend, load_pool
 
 if TYPE_CHECKING:
@@ -151,6 +152,46 @@ class QuotaProjection:
 
     def weeks_needed(self, runs: int, stop_pct: float = WEEKLY_STOP_PCT) -> float:
         return runs * (1 + self.retry_rate) / self.weekly_runs(stop_pct)
+
+
+def model_factor(confirmation: ModelPrice, screening: ModelPrice) -> float:
+    """The largest list-price ratio between the confirmation and screening models (D7 841-846), at
+    least 1. For each token class the dearest of the confirmation model's base/long rate is divided
+    by the cheapest positive of the screening model's base/long rate; a class with no positive
+    screening rate is skipped. The cache-WRITE class is excluded (its rates are derived)."""
+    ratios = [1.0]
+    for base, long in (
+        ("input", "long_input"),
+        ("output", "long_output"),
+        ("cache_read", "long_cache_read"),
+    ):
+        dearest = max(getattr(confirmation, base), getattr(confirmation, long))
+        cheapest = [v for v in (getattr(screening, base), getattr(screening, long)) if v > 0]
+        if cheapest and dearest > 0:
+            ratios.append(dearest / min(cheapest))
+    return max(ratios)
+
+
+@dataclass(frozen=True)
+class CostProjection:
+    """The confirmation cost projection (D7 835-836): per-arm charge per task (micro-USD) and the
+    model factor. ``micros`` is the projected confirmation spend of an arm-set over
+    ``planned_tasks`` tasks; each per-arm term is rounded UP, since money rounds up everywhere
+    (``budget_cli._micro_usd``/``proxy_policy.ceil_sum`` use ROUND_CEILING)."""
+
+    charge_per_task_micro: Mapping[str, int]
+    model_factor: float
+
+    def micros(self, arms: Collection[str], planned_tasks: int) -> int:
+        return sum(
+            math.ceil(self.charge_per_task_micro[a] * self.model_factor * 1.5 * planned_tasks)
+            for a in arms
+        )
+
+    def fits(self, arms: Collection[str], planned_tasks: int, *, r: int, m: int, cap: int) -> bool:
+        """Whether the projection plus the run cap ``r`` and max reservation ``m`` fit ``cap`` (spec
+        794, inclusive)."""
+        return self.micros(arms, planned_tasks) + r + m <= cap
 
 
 @dataclass(frozen=True)

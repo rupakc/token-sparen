@@ -372,3 +372,36 @@ def test_quota_retry_inflation_and_bound_reason() -> None:
         SCREEN, pool=pool, quota=ROOMY_QUOTA, disk=small_disk, model="m", **FAST
     )
     assert any("disk" in r for r in plan.reasons) and not any("quota" in r for r in plan.reasons)
+
+
+# --- the D7 cost projection + model factor (Task A) --------------------------------------------
+
+from bench.streamjson import ModelPrice as _MP  # noqa: E402
+
+
+def test_model_factor_is_the_largest_ratio_at_least_one() -> None:
+    conf, screen = _MP(4.0, 20.0, 0.2), _MP(2.0, 10.0, 0.1)  # every class ratio 2.0
+    assert stages.model_factor(conf, screen) == 2.0
+
+
+def test_model_factor_floored_at_one() -> None:
+    assert stages.model_factor(_MP(1.0, 1.0, 1.0), _MP(5.0, 5.0, 5.0)) == 1.0
+
+
+def test_model_factor_uses_the_long_tier_and_skips_zero_screen_rates() -> None:
+    conf = _MP(2.0, 2.0, 2.0, 100, 10.0, 2.0, 2.0)  # input long rate 10 is dearest
+    screen = _MP(2.0, 2.0, 2.0)  # long_* default 0 -> only the base rate counts
+    assert stages.model_factor(conf, screen) == 5.0  # input: max(2,10)/min(2) = 5
+
+
+def test_cost_projection_micros_sums_per_arm_rounded_up() -> None:
+    p = stages.CostProjection({"baseline": 1000, "token-sparen": 1001}, 2.0)
+    assert p.micros({"baseline"}, 10) == 30000  # ceil(1000*2*1.5*10)
+    assert p.micros({"baseline", "token-sparen"}, 10) == 30000 + 30030  # 1001 term ceils to 30030
+
+
+def test_cost_projection_fits_is_inclusive_at_the_cap() -> None:
+    p = stages.CostProjection({"baseline": 1000}, 1.0)
+    cost = p.micros({"baseline"}, 10)  # 15000
+    assert p.fits({"baseline"}, 10, r=100, m=50, cap=cost + 150)  # exactly R+M left
+    assert not p.fits({"baseline"}, 10, r=100, m=50, cap=cost + 149)  # one micro short
