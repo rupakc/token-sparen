@@ -816,7 +816,11 @@ def test_fix_screening_writes_stage_fixed_and_is_idempotent(home: Path, tmp_path
     )
     fixed = Budget(account).view().campaigns[bid].fixed
     assert "screening" in fixed
-    assert fixed["screening"]["header"]["arms"] == ["baseline", "token-sparen"]
+    fh = fixed["screening"]["header"]
+    assert fh["arms"] == ["baseline", "token-sparen"]
+    assert "keys_sha256" in fh and fh["pool"] and fh["results"]
+    # the full ledger header: the two price-table defaults the Ledger adds are present (D5 396)
+    assert "price_table_version" in fh and "price_table_id" in fh
     assert set(fixed["screening"]["prices"]) == {"claude-sonnet-5-5"}
     assert fixed["screening"]["plan"] is None
     # idempotent: a second call with different inputs does not raise or overwrite

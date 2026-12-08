@@ -1735,3 +1735,30 @@ def test_stage_fixed_r_floor_ignores_another_stages_smoke() -> None:
         _base(authorise(scope="smoke-confirmation")), 40, scope="smoke-confirmation", tag="c"
     )
     accepted(state, stage_fixed(r=100))  # the screening floor is unaffected
+
+
+def test_largest_clean_smoke_known_counts_known_only_not_estimated() -> None:
+    # a clean smoke never has an estimated charge (the engine forbids it), but the helper is
+    # known-only by construction: even a run carrying estimated returns its known (spec 450-451).
+    st = bd.State(host_id="a" * 32, salt=sha("s"))
+    st.campaigns[B] = bd.Campaign(
+        budget_id=B, campaign="m5", workspace="/w", workspace_sha256=sha("/w")
+    )
+    st.runs[RUN] = bd.Run(
+        run_id=RUN,
+        budget_id=B,
+        scope="smoke-screening",
+        key_id="k",
+        attempt=1,
+        run_dir="d",
+        r=100,
+        m=50,
+        cap=1000,
+        rehearsal_id=sha("r"),
+        fingerprint=FP,
+        known=20,
+        estimated=999,
+        closed=True,
+    )
+    st.smoke_results[RUN] = {"run_id": RUN, "clean": True, "reasons": [], "rehearsal_id": sha("r")}
+    assert bd.largest_clean_smoke_known(st, B, "screening") == 20

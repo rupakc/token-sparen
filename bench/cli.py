@@ -951,6 +951,9 @@ def _fix_screening(
     keys_sha256 = hashlib.sha256(json.dumps(key_ids, separators=(",", ":")).encode()).hexdigest()
     fixed_header = {
         **header,
+        # the two defaults the Ledger adds, so stage_fixed.header is the FULL ledger header (D5 396)
+        "price_table_version": streamjson.PRICE_TABLE_VERSION,
+        "price_table_id": streamjson.PRICE_TABLE_ID,
         "arms": list(arms),
         "keys_sha256": keys_sha256,
         "pool": pool,

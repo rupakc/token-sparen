@@ -92,7 +92,7 @@ header)` helper or in `budget_cli`). Test: `tests/bench/test_bench_cli.py` or `t
 **Interfaces — consumes** `campaign.authorised[stage]` (r, price_date, policy_sha256, price_sha256),
 `streamjson.PRICE_TABLE`, the screening header pieces. **Produces** a function that writes one
 `stage_fixed` record via `budget.write`: `stage`, the full `header` (the ledger header plus
-`arms`, `keys_sha256` = sha256 of the ordered `keys.json`, `pool`, and the preflight `results`
+`arms`, `keys_sha256` = a canonical sha256 of the ordered key ids, `pool`, and the preflight `results`
 covering the whole committed pool), `r`/`price_date`/`policy_sha256` copied from the authorisation,
 `prices` = the price-table entries of the stage's model (`{model: asdict(PRICE_TABLE[model])}`,
 matching the authorisation's `price_sha256`), `plan`/`plan_sha256` = None for screening. Returns
@@ -174,8 +174,8 @@ is written at plan time — deferred to the projection/confirmation part` marker
   the current rehearsal id for every arm" is a SEPARATE gate, DEFERRED to a tracked follow-up (not
   this part); noted in MEMORY.md. So this part stays faithful to D5 only.
 - **M1 (order):** in `_run_stage` screening, compute `keys` + write `keys.json` FIRST, then (real
-  run only) write `stage_fixed` (its header carries `keys_sha256` = sha256 of the ordered
-  `keys.json` bytes), then `_stage_ledger`, then `run_campaign`. Pin: `stage_fixed` is written
+  run only) write `stage_fixed` (its header carries `keys_sha256` = a canonical
+  sha256 of the ordered key ids), then `_stage_ledger`, then `run_campaign`. Pin: `stage_fixed` is written
   before `_stage_ledger`, not merely before `run_campaign`.
 - **M2 (header superset):** do NOT widen `ledger.HEADER_KEYS`. `stage_fixed.header` = the current
   cli ledger header (`campaign, stage, harness_commit, plugin_hash, plugin_ref, pins, model,
