@@ -1,5 +1,7 @@
 # E4 Projection: cost + pace replaces the Max quota (D7) Implementation Plan
 
+> **Implementers:** the AUTHORITATIVE task list is the ROUND-3 FINAL DESIGN (2026-12-08) section at the END of this file; the Task 1-4 bodies in the middle are superseded.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans (native) or
 > superpowers:subagent-driven-development. Steps use checkbox (`- [ ]`) syntax.
 
@@ -315,3 +317,130 @@ recomputes the projection per trial arm-set); (5) the confirmation model id for 
 lookup = `load_policy(policy_path, "confirmation").model`. Minors 6-12 (empty-journal guard, filter
 on `Run.scope`, stale scalar bodies, history-append trigger fields, dry per-arm charge, the
 anchors.RUN_CAP module import, F8 nesting) settle during implementation.
+
+---
+
+## UNBLOCKED 2026-12-08 (stage_fixed landed): authoritative resolutions of the round-2 items
+
+`stage_fixed` (D5) is now on main (8ae0f61): `cli._fix_screening` writes the screening record with
+`prices` and the full header. The round-2 blockers resolve as:
+
+1. **`stage_fixed.prices` schema (RESOLVED):** `{resolved_prefix: asdict(ModelPrice)}` — a single
+   entry for the screening model, keyed by its PRICE_TABLE prefix (see `budget_cli.stage_fixed_record`).
+   Projection reads the screening model's rates from `campaign.fixed["screening"]["prices"]` (its one
+   value), via `Budget(ws.account).view()`.
+2. **The per-task denominator (RESOLVED):** spec 835 "all screening charges of the arm / number of
+   tasks in the header's key set". Read from the budget journal, NOT the header hash: filter
+   `view().runs` to `run.scope == "screening"` (minor 7), group by `arm = key_id.split("/")[2]`.
+   `screening_task_count` = the number of DISTINCT task instance_ids (`key_id.split("/")[4]`) across
+   those runs (one screening run per task, the seed is fixed, so this equals each arm's run count).
+   `charge_per_task_micro[arm] = sum(run.known + run.estimated for that arm's runs) / task_count`
+   (integer division to micro-USD; retries are already included, spec 839). An arm with no screening
+   run contributes nothing / is not projectable → refuse (empty-journal guard, minor 6).
+3. **`CostProjection` is PER-ARM (RESOLVED):** `@dataclass CostProjection{ charge_per_task_micro:
+   dict[str,int], model_factor: float }` with `micros(arms: set[str], planned_tasks: int) -> int =
+   sum(round(charge_per_task_micro[a] * model_factor * 1.5 * planned_tasks) for a in arms)` (spec
+   836). The scalar Task-1 body and its `micros(10)==30000` test are SUPERSEDED; the new test builds
+   a 2-arm projection and checks the summed micros for a given arm-set + planned_tasks.
+4. **`model_factor` (RESOLVED, spec 841-846):** the largest list-price ratio, at least 1. For each
+   token class c in {input, output, cache_read}: numerator = the dearest of the CONFIRMATION model's
+   base/long rate for c = `max(conf[c], conf[long_c])`; denominator = the cheapest ABOVE 0 of the
+   SCREENING model's base/long rate for c = `min(v for v in (screen[c], screen[long_c]) if v > 0)`;
+   skip a class whose screening denominator has no positive rate. `model_factor = max(1.0, max ratio
+   over classes)`. The confirmation model = `load_policy(policy_path, "confirmation").model` →
+   `streamjson.price_for(...)` (current table); the screening model's rates = the one value of
+   `stage_fixed.prices`. (ModelPrice long fields: long_input/long_output/long_cache_read; 0 = no tier.)
+5. **Signatures (RESOLVED):** `fits(projection: CostProjection, *, arms: set[str], planned_tasks: int,
+   r: int, m: int, cap: int) -> bool` = `projection.micros(arms, planned_tasks) + r + m <= cap` (spec
+   794, `<=` inclusive). `plan_confirmation`/`confirmation_spec` take the `CostProjection` + cap/r/m +
+   planned_tasks and recompute `fits` per trial arm-set as each optional arm is admitted. `_limits`
+   returns the human reasons (cost `projection+R+M>cap`, pace `weeks_at_pace>WEEKS`, disk headroom).
+   Confirmation's own `stage_fixed`/model-factor-refusal (spec 846) stays with the deferred
+   confirmation-stage_fixed part; projection only SIZES (power/calibrate) and does not write it.
+
+Minors 6-12 (empty-journal guard, `Run.scope` filter, stale scalar bodies, history-append trigger
+fields, dry per-arm charge = one scripted scalar per arm, `anchors.RUN_CAP` module import verified
+cycle-free, F8 nests power_runs/power_history_sha256 under the `power` object) settle in
+implementation. A fresh cold review confirms readiness before coding.
+
+---
+
+# ROUND-3 FINAL DESIGN (2026-12-08) — THE AUTHORITATIVE TASK LIST (supersedes Tasks 1-4 above)
+
+Implementers follow THIS section; the Task 1-4 bodies above are superseded (they describe the
+earlier scalar design). Resolves the round-3 review (1 blocker + 4 majors + minors). The code facts
+were verified against main.
+
+## Core types & formulas (money rounds UP everywhere, matching `budget_cli._micro_usd` ROUND_CEILING)
+
+- `@dataclass(frozen=True) class CostProjection`: `charge_per_task_micro: dict[str, int]` (per arm),
+  `model_factor: float`. Method `micros(arms: set[str], planned_tasks: int) -> int =
+  sum(ceil_div_free(charge_per_task_micro[a] * model_factor * 1.5 * planned_tasks) for a in arms)`,
+  where each per-arm term is rounded UP to an int with `math.ceil` (NOT `round`; MAJOR 2). An arm in
+  `arms` with no entry in `charge_per_task_micro` is a programming error — callers pass only admitted
+  arms that were projected (MINOR 8: the dry scripted dict must cover every candidate arm).
+- **Per-arm charge (MAJOR 3):** from the screening budget journal, `state = Budget(ws.account).view()`;
+  `screening = [r for r in state.runs.values() if r.scope == "screening"]`; `task_count =
+  len({r.key_id.split("/")[4] for r in screening})` (DISTINCT instance ids — NOT `len(runs)`, which
+  over-counts retries/crashes, spec 831); group by `arm = r.key_id.split("/")[2]`;
+  `charge_per_task_micro[arm] = ceil(sum(r.known + r.estimated for that arm) / task_count)` (spec
+  835; retries already included, spec 839). Refuse with `CliError` if `task_count == 0` or a core arm
+  has no screening run (MINOR 6 empty-journal guard).
+- **`model_factor` (spec 841-846):** confirmation model = `load_policy(_policy_path(),
+  "confirmation").model` → `streamjson.price_for(...)`; screening model rates = the single value of
+  `campaign.fixed["screening"]["prices"]` (→ `ModelPrice(**that)`). For each class c in `(("input",
+  "long_input"), ("output","long_output"), ("cache_read","long_cache_read"))`: num = `max(conf.base,
+  conf.long)`; denom candidates = `[v for v in (screen.base, screen.long) if v > 0]`; skip the class
+  if `denom` is empty; ratio = `num / min(denom)`. `model_factor = max(1.0, max(ratios))`. The
+  cache-WRITE class is excluded because its rates are derived (`input × 1.25/2.0`), adding no
+  independent ratio (MINOR 12).
+- **`fits(projection: CostProjection, *, arms: set[str], planned_tasks: int, r: int, m: int, cap:
+  int) -> bool`** in `stages.py` = `projection.micros(arms, planned_tasks) + r + m <= cap` (spec 794,
+  inclusive). There is NO `feasible` in `power.py` (MAJOR 4; the old name is dropped). `m` =
+  `load_policy(_policy_path(), "confirmation").max_reservation`.
+- `_limits(projection, *, arms, planned_tasks, r, m, cap, disk, headroom_gb, weeks) -> list[str]`:
+  the human reasons — cost (`not fits(...)`), pace (`weeks > WEEKS`), disk (`headroom_gb < floor`)
+  (MINOR 6). `weeks_at_pace(runs)` unchanged.
+
+## Control flow — the over-cap refuse-to-record seam (BLOCKER 1 + MAJOR 4)
+
+`power_step(ws)` is the single place that decides recordability:
+1. `require_real_state`-guarded `Budget(ws.account).view()` (confirm the identity guard on the real
+   `power` path, MINOR 9; dry runs use the scripted per-arm charge, no journal).
+2. compute `charge_per_task_micro`, `model_factor`, the sizing (`arms`, `planned_tasks` from
+   `power.plan(...).required_tasks` as today — `planned_tasks` is derived here, NOT an input to
+   `plan_confirmation`, MINOR 7).
+3. `projection = CostProjection(charge_per_task_micro, model_factor)`.
+4. **COST gate (hard, spec 794 "cannot be recorded"):** if `not fits(projection, arms=…,
+   planned_tasks=…, r=R, m=M, cap=cap)` → `raise CliError("the plan is too expensive for the cap
+   ($…); raise the cap and run power again, or stop")` and write NO `power.json`. Recording is gated
+   downstream purely by `power.json`'s existence (`_confirmation_plan`/`write_plan` need it), so NO
+   `recordable` field and NO cost check is added to `write_plan` (resolves the blocker's
+   contradiction).
+5. else write `power.json` with `verdict` = `"underpowered"` when over-pace (`weeks > WEEKS`) or the
+   sizing is underpowered, else `"ok"`; an over-pace plan still records and can run (spec 794).
+
+## Tasks (TDD; each ends green on pytest/ruff/format/mypy/denylist)
+
+- **Task A — CostProjection + model_factor + fits (`stages.py`).** Tests: a 2-arm `CostProjection`
+  with a known `charge_per_task_micro`/`model_factor` → `micros({a,b}, tasks)` equals the per-arm
+  `ceil(... )` summed (replaces the scalar `micros(10)==30000` test, MAJOR 5); `model_factor` on a
+  hand-built conf/screen `ModelPrice` pair (incl. a long-tier and a zero-rate class skipped) → the
+  spec ratio, floored at 1.0; `fits` boundary at `projection+R+M == cap` (true) and one micro over
+  (false). Commit `feat(bench): cost projection, model factor and fits (D7)`.
+- **Task B — the screening-charge reader + dry scalar.** A helper
+  `screening_charges(state, *, dry_scalar=None) -> dict[str,int]` returning per-arm
+  `charge_per_task_micro` (distinct-instance_id denominator; or the scripted per-arm scalar in dry).
+  Tests: a seeded screening journal with retries → per-arm charge divides by DISTINCT tasks not run
+  count; empty journal → CliError. Commit `feat(bench): per-arm screening charge-per-task (D7)`.
+- **Task C — `power_step` control flow + `cmd_calibrate` + delete `quota.py`.** Rewrite `power_step`
+  to the control flow above; `cmd_calibrate` drops `--pct-per-run/--runs-per-week/--retry-rate` and
+  the `quota` block (disk + `screening_last_end` only); delete `bench/quota.py` and its imports
+  (`stages.py:35`, `cli.py:105`; comments at `ledger.py:19`/`budget.py:44`; `test_quota.py`;
+  `test_scheduler.py:28`; the `test_proxy.py` audit literal). Tests: over-cap → CliError + no
+  `power.json`; affordable-but-over-pace → `power.json` verdict `underpowered`; affordable+in-pace →
+  `ok`. Commit `feat(bench): power sizes on cost+pace and refuses an over-cap plan (D7)`.
+- **Task D — power-history + report + gate.** `power.json`/`e4.json` gain `power_runs` and
+  `power_history_sha256` NESTED under the `power` object (MINOR 11; `cap_increases` deferred, MINOR
+  10, noted as a known D7 divergence). `report_step` folds them in. Then the full gate + drift-check
+  vs D7 (785-847) + MEMORY.md + push. Commit `feat(bench): power history + report fields (D7)`.
