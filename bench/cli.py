@@ -1600,6 +1600,23 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _refuse_preflight_if_fixed(ws: Workspace) -> None:
+    """Preflight is refused once screening is fixed (D5 410-411): its pool and ``results`` are
+    pinned in ``stage_fixed`` and cannot change. No budget yet (preflight precedes ``budget init``)
+    means nothing is fixed, so it is allowed."""
+    from bench import budget_cli  # lazy: budget_cli imports cli at module load
+
+    try:
+        state = Budget(ws.account).view()
+    except JournalError:
+        return
+    campaign = budget_cli._campaign_for_workspace(state, ws)
+    if campaign is not None and "screening" in campaign.fixed:
+        raise CliError(
+            "screening is fixed; preflight can no longer change it (run it before `run`)"
+        )
+
+
 def cmd_preflight(args: argparse.Namespace) -> int:
     ws = open_workspace(args)
     if ws.dry_run:
@@ -1608,6 +1625,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         _require_benchmark_host()
         refuse_credential_env(os.environ)  # real commands refuse a credential in the env (D2)
         _require_harness(ws)
+        _refuse_preflight_if_fixed(ws)  # D5 410-411: not once screening is fixed
         grader = _real_grader(ws)
         rows = load_dataset_rows(ws.root)
         ids = {t.instance_id for t in load_pool() if args.tasks == "pool" or t.mini}

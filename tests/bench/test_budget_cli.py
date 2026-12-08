@@ -931,3 +931,28 @@ def test_require_clean_smokes_refuses_a_stale_rehearsal_id_or_unclean(
     _seed_clean_smoke(account, bid, "token-sparen", clean=False)  # current id but unclean
     with pytest.raises(CliError, match="baseline, token-sparen"):
         cli._require_clean_smokes(ws, "screening", ("baseline", "token-sparen"), lambda _a: _RID)
+
+
+# --- _refuse_preflight_if_fixed: preflight refused once screening is fixed (D5 410-411) --------
+
+
+def test_refuse_preflight_if_fixed_allows_before_fixing_and_without_a_budget(
+    home: Path, tmp_path: Path
+) -> None:
+    account, ws = _account(home), _ws(tmp_path)
+    cli._refuse_preflight_if_fixed(ws)  # no budget journal yet -> allowed, no raise
+    bid = _seed_ready(account, ws)
+    _authorise_screening(account, bid)
+    cli._refuse_preflight_if_fixed(ws)  # authorised but not fixed -> allowed
+
+
+def test_refuse_preflight_if_fixed_refuses_once_screening_is_fixed(
+    home: Path, tmp_path: Path
+) -> None:
+    account, ws = _account(home), _ws(tmp_path)
+    bid = _seed_ready(account, ws)
+    _authorise_screening(account, bid)
+    _write_preflight(ws, cli.SCREENING.tasks)
+    cli._fix_screening(ws, dict(_HEADER), ("baseline",), ["m5/screening/baseline/0/t"])
+    with pytest.raises(CliError, match="screening is fixed"):
+        cli._refuse_preflight_if_fixed(ws)
