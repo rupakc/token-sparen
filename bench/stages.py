@@ -8,8 +8,8 @@ Confirmation (ruling M5-B1 and the M5 Task 9 review rulings): seed 0 only; the s
 `bench.power.plan` on the screening discordance (conservative ``f_plan``, exclusions simulated at
 the screening rates, at least `bench.power.MIN_PLAN_TASKS` tasks); tasks = Mini ∪
 `bench.tasks.extend` (seeded, stratified) up to that size; arms ``baseline`` + ``token-sparen``,
-then — each only while the projected quota of the whole stage still fits 6 weeks at the 60 %
-weekly stop and the disk stays above its 30 GB floor (ruling M5-N2) — the best competitor and
+then — each only while the stage's projected cost fits the confirmation cap, its pace fits 6 weeks
+and the disk stays above its 30 GB floor (ruling M5-N2) — the best competitor and
 ``ts-style`` (descriptive only: the gate reads token-sparen vs baseline). ``underpowered`` when no
 size within the pool reaches 80 % power or the two core arms alone do not fit; the owner then
 decides (`docs/release/gate-decision.toml`). Frozen at ``v1.0.0-rc1`` after the M6 pre-freeze
@@ -110,7 +110,7 @@ class StageSpec:
 
     @property
     def runs(self) -> int:
-        """Runs of the required arms (optional arms only run if quota allows)."""
+        """Runs of the required arms (optional arms only run if cost, pace and disk allow)."""
         return len(self.arms) * len(self.seeds) * len(self.tasks)
 
 
@@ -190,6 +190,9 @@ def screening_charges(state: State) -> dict[str, int]:
     for run in runs:
         arm = run.key_id.split("/")[2]
         totals[arm] = totals.get(arm, 0) + run.known + run.estimated
+    missing = [arm for arm in CORE_ARMS if arm not in totals]
+    if missing:
+        raise ValueError(f"screening has no runs for core arm(s): {', '.join(missing)}")
     return {arm: math.ceil(total / task_count) for arm, total in totals.items()}
 
 
@@ -310,7 +313,7 @@ def style_screen_held(screen: Summary, *, n_boot: int = 1000) -> bool:
 class ConfirmationPlan:
     spec: StageSpec
     verdict: PowerVerdict  # the power plan's verdict, downgraded when the core does not fit
-    power: PowerPlan  # the simulation result (its own verdict ignores quota and disk)
+    power: PowerPlan  # the simulation result (its own verdict ignores cost, pace and disk)
     flip: FlipModel
     reasons: tuple[str, ...]
 

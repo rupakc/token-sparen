@@ -458,3 +458,12 @@ def test_screening_charges_refuses_an_empty_journal() -> None:
 
     with pytest.raises(ValueError, match="no screening runs"):
         stages.screening_charges(State(host_id="h", salt="s"))
+
+
+def test_screening_charges_refuses_a_missing_core_arm() -> None:
+    from bench.budget import State
+
+    s = State(host_id="h", salt="s")
+    s.runs["r1"] = _screen_run("r1", "baseline", "t1", 10)  # token-sparen core arm absent
+    with pytest.raises(ValueError, match="core arm"):
+        stages.screening_charges(s)

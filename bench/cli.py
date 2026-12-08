@@ -1825,6 +1825,8 @@ def cmd_analyse(args: argparse.Namespace) -> int:
 
 def cmd_power(args: argparse.Namespace) -> int:
     ws = open_workspace(args)
+    if not ws.dry_run:
+        require_real_state(os.environ)  # the real power path reads the account budget journal
     doc = power_step(ws)
     print(f"power: {doc['verdict']}; confirmation spec written (power.json)")
     for reason in doc["reasons"]:
