@@ -7,17 +7,23 @@ a clean smoke per arm (with the current rehearsal id) gates a real ``run`` (spec
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
-from bench.backends import RunOutcome
-from bench.budget import State
+from bench.backends import Backend, RunOutcome, RunRequest
+from bench.budget import Budget, RecordRefused, State
 from bench.credentials import CliError
+from bench.proxy_factory import RunNotOpened
+from bench.proxy_gate import HandOver
+from bench.scheduler import EXIT_CODES
 
 # The two measured arms whose smoke cost must be comparable (spec 1059); competitors report-only.
 MEASURED_ARMS = frozenset({"baseline", "token-sparen"})
 # a status is a clean smoke if ok, or agent_fail other than these two (spec 1057)
 _UNCLEAN_AGENT_FAIL = frozenset({"budget", "timeout"})
+HANDOVER_EXIT = 13  # D1: a hand-over leaves the run open; no smoke_result is written
 
 
 def cost_mismatch(proxy: Mapping[str, Any]) -> str | None:
@@ -108,3 +114,82 @@ def smoke_attempt(
     if same_id == 0 and not is_baseline and not owner_approved_baseline:
         raise CliError("a non-baseline arm's first smoke needs --owner-approved-baseline")
     return all_n + 1
+
+
+def run_smoke(
+    budget: Budget,
+    backend: Backend,
+    req: RunRequest,
+    *,
+    planned_model: str,
+    planned_version: str,
+    cost_must_match: bool,
+    result_path: Path,
+) -> int:
+    """Run one smoke through the proxy backend, record its ``smoke_result`` and write the readable
+    JSON copy; return the exit code (spec 1046, 1055-1059). The run opens, forwards and closes
+    inside ``backend.run``; a ``RunNotOpened`` (nothing opened) maps to exit 3 (too little left) or
+    13 (hand-over) or a :class:`CliError` (a setup error the owner must fix), and a ``HandOver``
+    during the run leaves it open with no ``smoke_result`` (exit 13). Otherwise the run closed, so
+    its ``smoke_result`` is written against the run located by ``(key_id, attempt)``; a record the
+    engine refuses counts as not clean. Exit 0 if clean, 1 if not."""
+    try:
+        outcome = backend.run(req)
+    except RunNotOpened as exc:
+        if exc.paused_budget:
+            return EXIT_CODES["paused_budget"]
+        if exc.handover:
+            return HANDOVER_EXIT
+        raise CliError(f"the smoke run_open was refused: {exc}") from exc
+    except HandOver as exc:
+        raise CliError(
+            f"the smoke handed over for recovery; the run is left open ({exc})", HANDOVER_EXIT
+        ) from exc
+    clean, reasons = smoke_clean(
+        outcome,
+        planned_model=planned_model,
+        planned_version=planned_version,
+        cost_must_match=cost_must_match,
+    )
+    state = budget.view()
+    run = next(
+        (r for r in state.runs.values() if r.key_id == req.key_id and r.attempt == req.attempt),
+        None,
+    )
+    if run is not None:
+        try:
+            budget.write(
+                lambda _s: {
+                    "kind": "smoke_result",
+                    "budget_id": run.budget_id,
+                    "run_id": run.run_id,
+                    "clean": clean,
+                    "reasons": reasons,
+                    "rehearsal_id": req.rehearsal_id,
+                }
+            )
+        except RecordRefused as exc:
+            clean, reasons = False, [*reasons, f"the smoke_result record was refused: {exc}"]
+    _write_result(result_path, outcome, req, clean=clean, reasons=reasons)
+    return 0 if clean else 1
+
+
+def _write_result(
+    path: Path, outcome: RunOutcome, req: RunRequest, *, clean: bool, reasons: list[str]
+) -> None:
+    """The readable JSON copy of a smoke (spec 1055: only a copy; the journal record decides)."""
+    summary: dict[str, Any] = {
+        "clean": clean,
+        "reasons": reasons,
+        "status": list(outcome.status),
+        "key_id": req.key_id,
+        "attempt": req.attempt,
+        "rehearsal_id": req.rehearsal_id,
+        "wall_s": round(outcome.wall_s, 3),
+    }
+    if outcome.d6 is not None:
+        summary["cost"] = {
+            k: outcome.d6.proxy.get(k) for k in ("known", "estimated", "client_cost")
+        }
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
