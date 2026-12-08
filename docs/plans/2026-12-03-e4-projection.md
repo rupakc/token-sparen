@@ -444,3 +444,31 @@ were verified against main.
   `power_history_sha256` NESTED under the `power` object (MINOR 11; `cap_increases` deferred, MINOR
   10, noted as a known D7 divergence). `report_step` folds them in. Then the full gate + drift-check
   vs D7 (785-847) + MEMORY.md + push. Commit `feat(bench): power history + report fields (D7)`.
+
+---
+
+## Task C design pin (2026-12-08): where cap/R/M come from at power time
+
+The cost gate `projection + R + M <= cap` reads the CONFIRMATION scope's budget (F1). Pinned:
+- **Real `power_step`:** `state = Budget(ws.account).view()`, `campaign = _campaign_for_workspace`;
+  `cap = campaign.authorised["confirmation"]["cap"]`, `R = ...["confirmation"]["r"]`;
+  `M = load_policy(_policy_path(), "confirmation").max_reservation`. If `"confirmation"` is not in
+  `campaign.authorised` → `CliError("authorise the confirmation scope before power")`. This is
+  consistent with the runbook order (init → authorise ALL scopes → screening → power → plan →
+  confirmation runs), so confirmation is authorised well before power.
+- **model_factor inputs:** confirmation model = `load_policy(_policy_path(), "confirmation").model`
+  → `streamjson.price_for(...)`; screening model rates = the one value of
+  `campaign.fixed["screening"]["prices"]` (→ `ModelPrice(**that)`).
+- **Per-arm charges:** `stages.screening_charges(state)` (Task B).
+- **Dry `power_step`:** no budget/policy — scripted: `charge_per_task_micro = {arm:
+  DRY_CHARGE_PER_TASK_MICRO}` over the candidate arms, `model_factor = 1.0` (DRY_MODEL priced the
+  same both sides), and a large scripted `cap` with small `R`/`M` so the dry plan fits. No journal
+  read, no authorise requirement.
+- **Pace:** add `stages.weeks_at_pace(runs: int) -> float = runs / (RUN_CAP * windows_per_week)`,
+  `windows_per_week = 7*24*3600 / scheduler.FIVE_HOURS_S`; the pace limit is `weeks_at_pace(spec.runs)
+  > WEEKS` (retries excluded). `_limits(spec, projection, disk, *, r, m, cap, weeks, floor_gb)`
+  combines cost (`not projection.fits(set(spec.arms), len(spec.tasks), r=r, m=m, cap=cap)`), pace and
+  disk; `fits = not _limits(...)` keeps its shape. `plan_confirmation`/`confirmation_spec` take
+  `projection: CostProjection` + `r`/`m`/`cap` in place of `quota`. Over-cap (the COST limit) at the
+  CORE arms → `power_step` raises `CliError` and writes NO `power.json` (spec 794 cannot record);
+  over-pace or underpowered core → verdict `underpowered`, writes `power.json` (can still run).
