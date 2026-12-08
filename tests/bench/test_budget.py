@@ -1687,3 +1687,51 @@ def test_default_account_dir_prefers_env_else_home() -> None:
 
     assert bd.default_account_dir({"TOKEN_SPAREN_BENCH_STATE": "/tmp/x"}) == _P("/tmp/x")
     assert bd.default_account_dir({}).name == ".token-sparen-bench"
+
+
+# --- the stage_fixed R floor (D5 448-452) -----------------------------------------------------
+
+
+def _smoke(
+    state: bd.State,
+    known: int,
+    *,
+    clean: bool = True,
+    scope: str = "smoke-screening",
+    tag: str = "s",
+) -> bd.State:
+    """Seed one finished smoke of `scope` with a `known` charge and a clean/unclean smoke_result."""
+    rid = nid()
+    return feed(
+        state,
+        *a_run(
+            *spend(known, run_id=rid),
+            run_id=rid,
+            scope=scope,
+            key_id=f"m5/{scope}/baseline/0/{tag}",
+        ),
+        smoke_result(run_id=rid, clean=clean, reasons=[] if clean else ["unclean"]),
+    )
+
+
+def test_stage_fixed_r_floor_accepts_exactly_five_times_the_largest_clean_smoke() -> None:
+    accepted(_smoke(_base(), 20), stage_fixed(r=100))  # 5*20 == 100 (>= is allowed)
+
+
+def test_stage_fixed_r_floor_refuses_below_five_times() -> None:
+    refused(_smoke(_base(), 21), stage_fixed(r=100))  # 5*21 = 105 > 100
+
+
+def test_stage_fixed_r_floor_is_zero_without_a_clean_smoke() -> None:
+    accepted(_base(), stage_fixed(r=100))  # no smoke -> floor 0 -> any r passes (spec 448-452)
+
+
+def test_stage_fixed_r_floor_ignores_an_unclean_smoke() -> None:
+    accepted(_smoke(_base(), 40, clean=False), stage_fixed(r=100))  # 5*40=200 if it counted
+
+
+def test_stage_fixed_r_floor_ignores_another_stages_smoke() -> None:
+    state = _smoke(
+        _base(authorise(scope="smoke-confirmation")), 40, scope="smoke-confirmation", tag="c"
+    )
+    accepted(state, stage_fixed(r=100))  # the screening floor is unaffected

@@ -496,6 +496,23 @@ def _check_authorise(state: State, rec: Rec) -> Problems:
         yield "rule", "only the rehearsal campaign has the rehearsal scope, and no other scope"
 
 
+def largest_clean_smoke_known(state: State, budget_id: str, stage: str) -> int:
+    """The largest known charge of any clean smoke of ``stage`` in this campaign (D5 448): the
+    max ``known`` over runs in the ``smoke-<stage>`` scope with a clean ``smoke_result``; 0 if none.
+    Estimated charges never count (only ``run.known``), so an outage cannot raise the floor."""
+    scope = f"smoke-{stage}"
+    return max(
+        (
+            run.known
+            for run in state.runs.values()
+            if run.budget_id == budget_id
+            and run.scope == scope
+            and state.smoke_results.get(run.run_id, {}).get("clean")
+        ),
+        default=0,
+    )
+
+
 def _check_stage_fixed(state: State, rec: Rec) -> Problems:
     campaign, stage = state.campaigns[rec["budget_id"]], rec["stage"]
     yield from _blockers(state, campaign)
@@ -508,6 +525,9 @@ def _check_stage_fixed(state: State, rec: Rec) -> Problems:
         yield "rule", "r, price_date or policy_sha256 differs from the authorisation"
     if stage == "confirmation" and "screening" not in campaign.fixed:
         yield "rule", "screening must be fixed first"
+    floor = 5 * largest_clean_smoke_known(state, rec["budget_id"], stage)
+    if rec["r"] < floor:
+        yield "rule", f"R must be at least 5x the largest clean smoke known charge ({floor})"
 
 
 def _check_run_open(state: State, rec: Rec) -> Problems:
