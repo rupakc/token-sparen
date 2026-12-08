@@ -845,3 +845,89 @@ def test_fix_screening_refuses_an_unauthorised_stage(home: Path, tmp_path: Path)
     _write_preflight(ws, cli.SCREENING.tasks)
     with pytest.raises(CliError, match="not authorised"):
         cli._fix_screening(ws, dict(_HEADER), ("baseline",), ["t"])
+
+
+# --- _require_clean_smokes: a real run needs a clean smoke per arm (D9c 1061) -----------------
+
+_RID = _sha("rehearsal-current")
+
+
+def _seed_clean_smoke(
+    account: Path, bid: str, arm: str, *, rid: str = _RID, clean: bool = True
+) -> None:
+    b = Budget(account)
+    if "smoke-screening" not in b.view().campaigns[bid].authorised:
+        b.write(
+            lambda s: {
+                "kind": "authorise",
+                "budget_id": bid,
+                "scope": "smoke-screening",
+                "cap": 10_000,
+                "r": 100,
+                "provider_limit": 1_000_000,
+                "price_date": "2026-11-30",
+                "price_sha256": budget_cli._price_sha256(),
+                "policy_sha256": "a" * 64,
+                "global_inference": True,
+                "no_priority_tier": True,
+            }
+        )
+    run_id = new_id()
+    key_id = f"m5/smoke-screening/{arm}/0/django__django-9296"
+    b.write(
+        lambda s: {
+            "kind": "run_open",
+            "budget_id": bid,
+            "run_id": run_id,
+            "scope": "smoke-screening",
+            "key_id": key_id,
+            "attempt": 1,
+            "run_dir": f"smoke/{arm}/{run_id[-6:]}",
+            "r": 100,
+            "m": 50,
+            "rehearsal_id": rid,
+            "fingerprint": "f" * 16,
+        }
+    )
+    b.write(lambda s: {"kind": "run_close", "budget_id": bid, "run_id": run_id})
+    b.write(
+        lambda s: {
+            "kind": "smoke_result",
+            "budget_id": bid,
+            "run_id": run_id,
+            "clean": clean,
+            "reasons": [] if clean else ["unclean"],
+            "rehearsal_id": rid,
+        }
+    )
+
+
+def test_require_clean_smokes_passes_when_every_arm_has_a_clean_smoke(
+    home: Path, tmp_path: Path
+) -> None:
+    account, ws = _account(home), _ws(tmp_path)
+    bid = _seed_ready(account, ws)
+    _seed_clean_smoke(account, bid, "baseline")
+    _seed_clean_smoke(account, bid, "token-sparen")
+    cli._require_clean_smokes(
+        ws, "screening", ("baseline", "token-sparen"), lambda _a: _RID
+    )  # no raise
+
+
+def test_require_clean_smokes_refuses_a_missing_arm(home: Path, tmp_path: Path) -> None:
+    account, ws = _account(home), _ws(tmp_path)
+    bid = _seed_ready(account, ws)
+    _seed_clean_smoke(account, bid, "baseline")  # token-sparen has none
+    with pytest.raises(CliError, match="token-sparen"):
+        cli._require_clean_smokes(ws, "screening", ("baseline", "token-sparen"), lambda _a: _RID)
+
+
+def test_require_clean_smokes_refuses_a_stale_rehearsal_id_or_unclean(
+    home: Path, tmp_path: Path
+) -> None:
+    account, ws = _account(home), _ws(tmp_path)
+    bid = _seed_ready(account, ws)
+    _seed_clean_smoke(account, bid, "baseline", rid=_sha("old"))  # clean but a stale rehearsal id
+    _seed_clean_smoke(account, bid, "token-sparen", clean=False)  # current id but unclean
+    with pytest.raises(CliError, match="baseline, token-sparen"):
+        cli._require_clean_smokes(ws, "screening", ("baseline", "token-sparen"), lambda _a: _RID)

@@ -912,6 +912,44 @@ def _stage_ledger(ws: Workspace, stage: str, header: Mapping[str, Any]) -> Ledge
         raise CliError(f"{exc}{hint}") from exc
 
 
+def _require_clean_smokes(
+    ws: Workspace, stage: str, arms: Sequence[str], rehearsal_of: Callable[[str], str]
+) -> None:
+    """A real ``run`` needs a clean smoke with the current rehearsal id for every arm of its stage
+    (D9c 1061-1062). Refuses (nothing written) listing the arms whose ``smoke-<stage>`` scope has no
+    clean ``smoke_result`` at the arm's current rehearsal id."""
+    from bench import budget_cli  # lazy: budget_cli imports cli at module load
+
+    budget = Budget(ws.account)
+    try:
+        state = budget.view()
+    except JournalError as exc:
+        raise CliError(f"the budget is not ready (run budget init/authorise): {exc}") from exc
+    campaign = budget_cli._campaign_for_workspace(state, ws)
+    if campaign is None:
+        raise CliError("this workspace has no budget campaign; run `budget init` first")
+    scope = f"smoke-{stage}"
+    missing = []
+    for arm in arms:
+        rid = rehearsal_of(arm)
+        clean = any(
+            sr["clean"]
+            and sr["rehearsal_id"] == rid
+            and (run := state.runs.get(run_id)) is not None
+            and run.budget_id == campaign.budget_id
+            and run.scope == scope
+            and run.key_id.split("/")[2] == arm
+            for run_id, sr in state.smoke_results.items()
+        )
+        if not clean:
+            missing.append(arm)
+    if missing:
+        raise CliError(
+            f"a clean smoke with the current rehearsal id is required for every arm; missing: "
+            f"{', '.join(missing)} (run `python -m bench smoke --stage {stage} --arm <arm>`)"
+        )
+
+
 def _fix_screening(
     ws: Workspace, header: dict[str, Any], arms: Sequence[str], key_ids: list[str]
 ) -> None:
@@ -1037,9 +1075,22 @@ def _run_stage(
     )
     key_ids = [k.id for k in keys]
     _write_json(ws.stage_dir(stage) / "keys.json", key_ids)
-    # D5 404: the order is checks -> stage_fixed -> the ledger. A real screening is fixed at its
-    # first run, before the ledger and any run_open; a resume where it is already fixed skips it.
-    # (Confirmation's stage_fixed is written at plan time and is deferred to the confirmation part.)
+    # Resolve every arm's rehearsal id ONCE (a real run only), before stage_fixed and any run_open,
+    # so a missing/failed rehearsal fails fast with no spend and the resolver never raises
+    # mid-campaign (after other arms were billed). The resolver is then a constant dict lookup.
+    rehearsal_ids = (
+        None if ws.dry_run else {a: rehearse.read_check_id(ws.root, stage, a) for a in arms}
+    )
+
+    def _rehearsal(arm: str) -> str:
+        assert rehearsal_ids is not None
+        return rehearsal_ids[arm]
+
+    # D5 404 / D9c 1061: all checks come before stage_fixed. A real run needs a clean smoke with
+    # the current rehearsal id for every arm; then a real screening fixes the stage (idempotent on
+    # a resume). Confirmation's stage_fixed is written at plan time (deferred to its own part).
+    if not ws.dry_run:
+        _require_clean_smokes(ws, stage, arms, _rehearsal)
     if stage == "screening" and not ws.dry_run:
         _fix_screening(ws, header, arms, key_ids)
     ledger = _stage_ledger(ws, stage, header)
@@ -1055,18 +1106,6 @@ def _run_stage(
 
     def sleep(seconds: float) -> None:
         heartbeat_sleep(seconds, rig.sleep, beat)
-
-    # Resolve every arm's rehearsal id ONCE, before any run_open spends: a missing or failed
-    # rehearsal for any arm fails fast here with no spend (a real run only; a dry run has none).
-    # The resolver is then a constant dict lookup, so it never re-reads the file or raises
-    # mid-campaign (after other arms have already been billed).
-    rehearsal_ids = (
-        None if ws.dry_run else {a: rehearse.read_check_id(ws.root, stage, a) for a in arms}
-    )
-
-    def _rehearsal(arm: str) -> str:
-        assert rehearsal_ids is not None
-        return rehearsal_ids[arm]
 
     try:
         status = sc.run_campaign(
