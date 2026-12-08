@@ -772,3 +772,72 @@ def test_stage_fixed_record_refuses_an_unpriced_model() -> None:
     auth = {"r": 1, "price_date": "2026-11-30", "policy_sha256": "a" * 64}
     with pytest.raises(streamjson.UnpricedModel):
         budget_cli.stage_fixed_record("b" * 32, "screening", {}, "no-such-model", auth)
+
+
+# --- _fix_screening: writing stage_fixed at the first screening run (D5) -----------------------
+
+
+def _authorise_screening(account: Path, bid: str, r: int = 100) -> None:
+    Budget(account).write(
+        lambda s: {
+            "kind": "authorise",
+            "budget_id": bid,
+            "scope": "screening",
+            "cap": 10_000,
+            "r": r,
+            "provider_limit": 1_000_000,
+            "price_date": "2026-11-30",
+            "price_sha256": budget_cli._price_sha256(),
+            "policy_sha256": "a" * 64,
+            "global_inference": True,
+            "no_priority_tier": True,
+        }
+    )
+
+
+def _write_preflight(ws: cli.Workspace, tasks: Any) -> None:
+    ws.grading.mkdir(parents=True, exist_ok=True)
+    cli._write_json(
+        ws.grading / "preflight.json",
+        {"results": {t: {"status": "ok", "reason": None} for t in tasks}},
+    )
+
+
+_HEADER = {"campaign": "m5", "stage": "screening", "model": "claude-sonnet-5-5"}
+
+
+def test_fix_screening_writes_stage_fixed_and_is_idempotent(home: Path, tmp_path: Path) -> None:
+    account, ws = _account(home), _ws(tmp_path)
+    bid = _seed_ready(account, ws)
+    _authorise_screening(account, bid)
+    _write_preflight(ws, cli.SCREENING.tasks)
+    cli._fix_screening(
+        ws, dict(_HEADER), ("baseline", "token-sparen"), ["m5/screening/baseline/0/t"]
+    )
+    fixed = Budget(account).view().campaigns[bid].fixed
+    assert "screening" in fixed
+    assert fixed["screening"]["header"]["arms"] == ["baseline", "token-sparen"]
+    assert set(fixed["screening"]["prices"]) == {"claude-sonnet-5-5"}
+    assert fixed["screening"]["plan"] is None
+    # idempotent: a second call with different inputs does not raise or overwrite
+    cli._fix_screening(ws, dict(_HEADER), ("baseline",), ["other"])
+    again = Budget(account).view().campaigns[bid].fixed["screening"]
+    assert again["header"]["arms"] == ["baseline", "token-sparen"]
+
+
+def test_fix_screening_refuses_an_incomplete_preflight(home: Path, tmp_path: Path) -> None:
+    account, ws = _account(home), _ws(tmp_path)
+    bid = _seed_ready(account, ws)
+    _authorise_screening(account, bid)
+    _write_preflight(ws, list(cli.SCREENING.tasks)[:1])  # covers only part of the pool
+    with pytest.raises(CliError, match="whole pool"):
+        cli._fix_screening(ws, dict(_HEADER), ("baseline",), ["t"])
+    assert "screening" not in Budget(account).view().campaigns[bid].fixed
+
+
+def test_fix_screening_refuses_an_unauthorised_stage(home: Path, tmp_path: Path) -> None:
+    account, ws = _account(home), _ws(tmp_path)
+    _seed_ready(account, ws)  # no authorise
+    _write_preflight(ws, cli.SCREENING.tasks)
+    with pytest.raises(CliError, match="not authorised"):
+        cli._fix_screening(ws, dict(_HEADER), ("baseline",), ["t"])

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -916,6 +917,54 @@ def _stage_ledger(ws: Workspace, stage: str, header: Mapping[str, Any]) -> Ledge
         raise CliError(f"{exc}{hint}") from exc
 
 
+def _fix_screening(
+    ws: Workspace, header: dict[str, Any], arms: Sequence[str], key_ids: list[str]
+) -> None:
+    """Write screening's ``stage_fixed`` (D5 396-402), once, before the ledger and any ``run_open``.
+    Idempotent: a resume where screening is already fixed returns without writing (later
+    authorisations do not change it). Refuses (nothing written) when the budget/campaign is not
+    ready, the stage is not authorised, the preflight does not cover the whole pool, or the model is
+    unpriced. The engine enforces the R floor (5x the largest clean smoke) as the record applies."""
+    from bench import budget_cli, streamjson  # lazy: budget_cli imports cli at module load
+
+    budget = Budget(ws.account)
+    try:
+        state = budget.view()
+    except JournalError as exc:
+        raise CliError(f"the budget is not ready (run `budget init`/`authorise`): {exc}") from exc
+    campaign = budget_cli._campaign_for_workspace(state, ws)
+    if campaign is None:
+        raise CliError("this workspace has no budget campaign; run `budget init` first")
+    if "screening" in campaign.fixed:
+        return  # already fixed (a resume): repeat only the missing steps (the ledger, the runs)
+    auth = campaign.authorised.get("screening")
+    if auth is None:
+        raise CliError("screening is not authorised (run `budget authorise`)")
+    pool = list(SCREENING.tasks)
+    results = _read_json(ws.grading / "preflight.json", "preflight").get("results", {})
+    missing = [t for t in pool if t not in results]
+    if missing:
+        raise CliError(
+            f"the preflight must cover the whole pool (run `preflight --tasks pool`): "
+            f"{len(missing)} task(s) missing"
+        )
+    keys_sha256 = hashlib.sha256(json.dumps(key_ids, separators=(",", ":")).encode()).hexdigest()
+    fixed_header = {
+        **header,
+        "arms": list(arms),
+        "keys_sha256": keys_sha256,
+        "pool": pool,
+        "results": results,
+    }
+    try:
+        record = budget_cli.stage_fixed_record(
+            campaign.budget_id, "screening", fixed_header, str(header["model"]), dict(auth)
+        )
+    except streamjson.UnpricedModel as exc:
+        raise CliError(f"the screening model is unpriced: {exc}") from exc
+    budget.write(lambda _s: record)
+
+
 def _run_stage(
     ws: Workspace,
     stage: str,
@@ -984,12 +1033,18 @@ def _run_stage(
     if not task_ids:
         raise CliError(f"no {stage} task passed the preflight")
     ws.stage_dir(stage).mkdir(parents=True, exist_ok=True, mode=0o700)
-    ledger = _stage_ledger(ws, stage, header)
     tasks = [rig.tasks[i] for i in task_ids]
     keys = sc.plan_order(
         streams(tasks), arms, seeds, campaign=ws.campaign, stage=stage, shuffle_seed=SHUFFLE_SEED
     )
-    _write_json(ws.stage_dir(stage) / "keys.json", [k.id for k in keys])
+    key_ids = [k.id for k in keys]
+    _write_json(ws.stage_dir(stage) / "keys.json", key_ids)
+    # D5 404: the order is checks -> stage_fixed -> the ledger. A real screening is fixed at its
+    # first run, before the ledger and any run_open; a resume where it is already fixed skips it.
+    # (Confirmation's stage_fixed is written at plan time and is deferred to the confirmation part.)
+    if stage == "screening" and not ws.dry_run:
+        _fix_screening(ws, header, arms, key_ids)
+    ledger = _stage_ledger(ws, stage, header)
 
     def beat() -> None:
         if publisher is not None:
