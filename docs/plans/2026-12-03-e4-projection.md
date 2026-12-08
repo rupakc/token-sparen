@@ -472,3 +472,33 @@ The cost gate `projection + R + M <= cap` reads the CONFIRMATION scope's budget 
   `projection: CostProjection` + `r`/`m`/`cap` in place of `quota`. Over-cap (the COST limit) at the
   CORE arms → `power_step` raises `CliError` and writes NO `power.json` (spec 794 cannot record);
   over-pace or underpowered core → verdict `underpowered`, writes `power.json` (can still run).
+
+---
+
+## Task C scope CORRECTION (2026-12-08): do NOT delete quota.py in this task
+
+Investigation found the round-3 "delete quota.py" is based on a misread: `bench/quota.py` is the
+Max-plan **quota GOVERNOR** (`QuotaReading`, `Account`, `decide`, `per_run_weekly_pct`,
+`window_bounds`), NOT the calibration `QuotaProjection` (which lives in `stages.py:134`). Facts:
+- The scheduler already moved OFF the governor (its own `FIVE_HOURS_S`; D7:797 "rate-limit events no
+  longer decide"); it imports only `bench.budget` (account lock), not `bench.quota`.
+- `budget.py:44` and `ledger.py:19` are COMMENTS; `ledger.py:88` is the `"quota"` record-KIND string
+  in a set (no code import of `QuotaReading`). So the ledger does not import the governor.
+- The only LIVE `bench.quota` code use is `cmd_calibrate` (`Account`, `per_run_weekly_pct`) + the
+  `stages.py:35` `QuotaPolicy` import (for `WEEKLY_STOP_PCT`).
+- The api-key PILOT ("never part of E4") may still use the governor; deleting it risks that path.
+
+**Corrected Task C scope (cost-model rewrite only; quota.py KEPT):**
+1. `stages.py`: remove `QuotaProjection` + `weeks_needed`/`weekly_runs`, the `QuotaPolicy` import and
+   `WEEKLY_STOP_PCT`; add `weeks_at_pace`; rewrite `_limits`/`fits`/`plan_confirmation`/
+   `confirmation_spec` to the `CostProjection` + `r`/`m`/`cap` model (per the Task C design pin).
+2. `cli.py`: rewrite `cmd_calibrate` to drop `--pct-per-run`/`--runs-per-week`/`--retry-rate` and the
+   quota block (no more `Account`/`per_run_weekly_pct`), and `power_step`/`_calibration` to the cost
+   model (per the design pin); drop the `from bench.quota import (...)` line.
+3. `quota.py` is then imported only by tests + the vestigial ledger kind string — HARMLESS dead code.
+   DO NOT delete it here (it is the Max-plan governor and may serve the pilot). Its deletion is a
+   SEPARATE, verified cleanup (confirm the pilot does not use it) — out of D7's scope. D7's "calibrate
+   loses its usage/retry-rate options" is satisfied by step 2, not by deleting the module.
+
+So Task C commits the cost-model rewrite; `test_quota.py`/`test_scheduler.py:28`/the `test_proxy.py`
+audit literal are left untouched (quota.py stays). Task D unchanged.
