@@ -662,3 +662,18 @@ def test_p8_e4_token_rules_are_shared_not_changed(
         assert cli.read_token(path) == value
     monkeypatch.setenv(cli.TOKEN_FILE_ENV, str(path))
     assert cli.read_token(None) == value
+
+
+def test_power_history_is_idempotent_and_counted_in_e4(dry_ws: Path, no_real_tools: Path) -> None:
+    hist = dry_ws / "power-history.jsonl"
+    assert hist.is_file()
+    rows = lambda: len([ln for ln in hist.read_text().splitlines() if ln.strip()])  # noqa: E731
+    before = rows()
+    assert before >= 1
+    assert cli.main(["power", "--out", str(dry_ws)]) == 0  # identical inputs -> no new row
+    assert rows() == before
+    # the confirmation e4.json nests the run count + chain sha256 under the power object (D7 888)
+    assert cli.main(["report", "--stage", "confirmation", "--out", str(dry_ws)]) == 0
+    e4 = json.loads((dry_ws / "reports" / "confirmation" / "e4.json").read_text("utf-8"))
+    assert e4["power"]["power_runs"] == before
+    assert len(e4["power"]["power_history_sha256"]) == 64

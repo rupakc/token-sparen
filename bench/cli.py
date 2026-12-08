@@ -1270,6 +1270,18 @@ def power_step(ws: Workspace) -> dict[str, Any]:
         )
         if not same and planned:
             raise CliError("the confirmation plan is recorded; the power result cannot change")
+    # D7 881-888: append each CHANGED power result to the history chain; identical inputs rewrite
+    # power.json from the same result without growing the history.
+    history = ws.root / "power-history.jsonl"
+    prior = (
+        [json.loads(line) for line in history.read_text().splitlines() if line.strip()]
+        if history.is_file()
+        else []
+    )
+    if not prior or prior[-1] != doc:
+        with history.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(doc, sort_keys=True) + "\n")
+        history.chmod(0o600)
     _write_json(path, doc)
     return doc
 
@@ -1437,6 +1449,11 @@ def report_step(ws: Workspace, stage: str, *, publish: bool, repo: Path | None =
         except PlanError as exc:
             raise CliError(f"confirmation plan: {exc}") from exc
         power = dict(plan.power)
+        history = ws.root / "power-history.jsonl"  # D7 888: the power-run count + the chain sha256
+        if history.is_file():
+            lines = [line for line in history.read_text().splitlines() if line.strip()]
+            power["power_runs"] = len(lines)
+            power["power_history_sha256"] = hashlib.sha256(history.read_bytes()).hexdigest()
         if STYLE_ARM in plan.arms:
             style = style_rule(ledger=ledger, n_boot=ws.n_boot)
         if publish and not plan.price_confirmed_on:
