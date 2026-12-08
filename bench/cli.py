@@ -47,7 +47,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from bench import rehearse
+from bench import rehearse, smoke
 from bench import scheduler as sc
 from bench.anchors import (
     ANCHOR_KEYS,
@@ -1583,6 +1583,100 @@ def _dry_pipeline(ws: Workspace, stages: Sequence[str], arms: str | None) -> int
     return 0
 
 
+def cmd_smoke(args: argparse.Namespace) -> int:
+    """One ungraded paid smoke of the smoke task for a stage+arm, charged to ``smoke-<stage>``
+    (D9c, spec 1035-1062). The write-nothing security refusals come first (host, credential env,
+    state identity, key), then the attempt gate, then one proxy run via ``smoke.run_smoke``."""
+    from bench import budget_cli  # lazy: budget_cli imports cli at module load
+
+    _require_benchmark_host()
+    refuse_credential_env(os.environ)
+    require_real_state(os.environ)
+    if not args.stage:
+        raise CliError("--stage is required")
+    if not args.arm:
+        raise CliError("--arm is required")
+    stage, arm = args.stage, args.arm
+    key = read_key(args.key_file)
+    ws = open_workspace(args, dry_run=False)
+    ws.bind_campaign(args.campaign)
+    frozen, _frec = _load_frozen(ws, stage)  # refuse a changed frozen plugin before any Docker use
+    registry = load_arms()
+    if arm not in registry:
+        raise CliError(f"unknown arm {arm!r}")
+    version = str(_pins(ws).get("claude_code") or "")
+    if not version:
+        raise CliError("toolchain pins.json lacks the pinned claude_code version")
+    budget = Budget(ws.account)
+    try:
+        state = budget.view()
+    except JournalError as exc:
+        raise CliError(f"the budget is not ready (run `budget init`/`authorise`): {exc}") from exc
+    campaign = budget_cli._campaign_for_workspace(state, ws)
+    if campaign is None:
+        raise CliError("this workspace has no budget campaign; run `budget init` first")
+    try:
+        policy = load_policy(budget_cli._policy_path(), stage)
+    except PolicyError as exc:
+        raise CliError(f"the proxy policy for {stage} is not ready: {exc}") from exc
+    rid = rehearse.read_check_id(ws.root, stage, arm)
+    key_id = f"{ws.campaign}/smoke-{stage}/{arm}/0/{smoke.SMOKE_TASK}"
+    n = smoke.smoke_attempt(
+        state,
+        budget_id=campaign.budget_id,
+        key_id=key_id,
+        rehearsal_id=rid,
+        is_baseline=arm == "baseline",
+        owner_approved_baseline=args.owner_approved_baseline,
+        owner_approved_retry=args.owner_approved_retry,
+    )
+    scope = f"smoke-{stage}"
+    factory = ProxyFactory(
+        key, budget, campaign.budget_id, scope, policy, state.salt,
+        workspace=ws.root, upstream=Upstream(),
+    )  # fmt: skip
+    environ = {k: v for k, v in os.environ.items() if k not in CREDENTIAL_VARS}
+    backend = DockerBackend(
+        ws.root / "toolchain", ws.root / "templates",
+        environ=environ, credential="proxy", factory=factory,
+    )  # fmt: skip
+    try:
+        task = {t.instance_id: t for t in load_pool()}[smoke.SMOKE_TASK]
+    except KeyError as exc:
+        raise CliError(f"the smoke task {smoke.SMOKE_TASK} is not in the pool") from exc
+    try:
+        rows = load_dataset_rows(ws.root)
+    except PoolError as exc:
+        raise CliError(f"dataset: {exc} (run `python -m bench prepare dataset`)") from exc
+    settings = sc.RunSettings()
+    run_dir = ws.root / "smoke" / "runs" / stage / arm / f"a{n}"
+    state_in = run_dir.parent / f"state-in-a{n}"
+    state_in.mkdir(parents=True, exist_ok=True, mode=0o700)
+    req = _RunRequest(
+        task=task,
+        arm=registry[arm],
+        seed=0,
+        stage=scope,
+        model=policy.model,
+        effort=settings.effort,
+        max_turns=settings.max_turns,
+        timeout_s=settings.timeout_s,
+        state_in=state_in,
+        run_dir=run_dir,
+        frozen=frozen if registry[arm].uses_frozen_plugin else None,
+        attempt=n,
+        campaign=ws.campaign,
+        problem_statement=str(rows.get(smoke.SMOKE_TASK, {}).get("problem_statement", "")),
+        rehearsal_id=rid,
+    )
+    result = ws.root / "smoke" / stage / f"{arm}-{rid}-{n}.json"
+    return smoke.run_smoke(
+        budget, backend, req,
+        planned_model=policy.model, planned_version=version,
+        cost_must_match=arm in smoke.MEASURED_ARMS, result_path=result,
+    )  # fmt: skip
+
+
 def cmd_invalidate(args: argparse.Namespace) -> int:
     ws = open_workspace(args)
     if args.key:
@@ -1715,6 +1809,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("smoke", parents=[common], help="one ungraded paid smoke of a stage+arm")
+    p.add_argument("--stage", type=_stage_arg)  # checked inside, after the security refusals
+    p.add_argument("--campaign", required=True)
+    p.add_argument("--arm")
+    p.add_argument(
+        "--owner-approved-baseline",
+        action="store_true",
+        help="a non-baseline arm's first smoke (the owner approved it in chat)",
+    )
+    p.add_argument(
+        "--owner-approved-retry",
+        action="store_true",
+        help="the 2nd or 3rd attempt for a rehearsal id (the owner approved it in chat)",
+    )
+    p.set_defaults(fn=cmd_smoke)
 
     p = sub.add_parser("invalidate", parents=[common], help="reopen a key or a time range")
     p.add_argument("--key")

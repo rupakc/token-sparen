@@ -19,6 +19,7 @@ from bench.proxy_factory import RunNotOpened
 from bench.proxy_gate import HandOver
 from bench.scheduler import EXIT_CODES
 
+SMOKE_TASK = "django__django-9296"  # the one task every smoke runs (spec 1035)
 # The two measured arms whose smoke cost must be comparable (spec 1059); competitors report-only.
 MEASURED_ARMS = frozenset({"baseline", "token-sparen"})
 # a status is a clean smoke if ok, or agent_fail other than these two (spec 1057)

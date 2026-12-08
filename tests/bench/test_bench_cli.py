@@ -276,6 +276,52 @@ def test_real_run_startup_check_order(
     assert not ws.exists()  # nothing written by any failing startup check
 
 
+@pytest.mark.skipif(os.name == "nt", reason="real workspaces are refused on Windows")
+def test_real_smoke_shares_the_startup_refusals(
+    no_real_tools: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ws = tmp_path / "real"
+    key = str(_key_file(tmp_path))
+    base = [
+        "smoke",
+        "--stage",
+        "screening",
+        "--campaign",
+        "m5",
+        "--arm",
+        "baseline",
+        "--out",
+        str(ws),
+    ]
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-apiXXXXXXXX")  # a credential in the env
+    assert cli.main([*base, "--key-file", key]) == 2
+    assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    assert cli.main(base) == 2  # no key file
+    assert "key file" in capsys.readouterr().err
+    monkeypatch.setattr(sc, "_HOST_OS", "nt")  # the host refusal fires first of all
+    assert cli.main([*base, "--key-file", key]) == 2
+    assert "macOS or Linux" in capsys.readouterr().err
+    assert not ws.exists()  # nothing written by any failing startup check
+
+
+@pytest.mark.skipif(os.name == "nt", reason="real workspaces are refused on Windows")
+def test_real_smoke_requires_stage_and_arm_after_the_security_checks(
+    no_real_tools: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws = tmp_path / "real"
+    key = str(_key_file(tmp_path))
+    out = ["--out", str(ws), "--key-file", key]
+    assert cli.main(["smoke", "--campaign", "m5", "--arm", "baseline", *out]) == 2
+    assert "--stage is required" in capsys.readouterr().err
+    assert cli.main(["smoke", "--stage", "screening", "--campaign", "m5", *out]) == 2
+    assert "--arm is required" in capsys.readouterr().err
+    assert not ws.exists()
+
+
 def test_parser_takes_key_file_not_token_file() -> None:
     parser = cli.build_parser()
     ns = parser.parse_args(["preflight", "--out", "/x", "--key-file", "/k"])
