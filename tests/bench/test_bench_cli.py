@@ -404,6 +404,19 @@ def test_quota_verb_is_removed(no_real_tools: Path, tmp_path: Path) -> None:
         cli.main(["quota", "set", "--weekly", "12", "--five-hour", "30", "--out", str(tmp_path)])
 
 
+def test_calibrate_rejects_the_removed_quota_options(no_real_tools: Path, tmp_path: Path) -> None:
+    # D7: calibrate is the disk projection only; the quota/retry options are gone
+    for opt in ("--pct-per-run", "--runs-per-week", "--retry-rate"):
+        with pytest.raises(SystemExit):
+            cli.main(["calibrate", opt, "1", "--out", str(tmp_path)])
+
+
+def test_calibration_json_has_no_quota_block(dry_ws: Path, no_real_tools: Path) -> None:
+    # the scripted dry calibration (and the real one) carry only the disk projection
+    doc = json.loads((dry_ws / "calibration.json").read_text("utf-8"))
+    assert "quota" not in doc and "disk" in doc
+
+
 def test_report_refuses_stale_or_advisory_gate(
     dry_ws: Path, no_real_tools: Path, tmp_path: Path
 ) -> None:

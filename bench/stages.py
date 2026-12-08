@@ -30,11 +30,11 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from bench import power
+from bench.anchors import RUN_CAP
 from bench.arms import load_arms
 from bench.budget import State
 from bench.power import FlipModel, PowerPlan, PowerVerdict
-from bench.quota import QuotaPolicy
-from bench.scheduler import DISK_FLOOR_GB
+from bench.scheduler import DISK_FLOOR_GB, FIVE_HOURS_S
 from bench.stats import GATE_SEED, MARGIN, Estimate, Exclusion, Summary, summarise_ledger
 from bench.streamjson import ModelPrice
 from bench.tasks import Task, extend, load_pool
@@ -50,9 +50,9 @@ __all__ = [
     "FROZEN_ARMS",
     "ConfirmationPlan",
     "DiskProjection",
+    "CostProjection",
     "PlanError",
     "PowerVerdict",
-    "QuotaProjection",
     "StagePlan",
     "StageSpec",
     "StyleVerdict",
@@ -68,6 +68,7 @@ __all__ = [
     "is_final_exclusion",
     "missing",
     "restrict",
+    "weeks_at_pace",
     "write_plan",
 ]
 
@@ -91,9 +92,8 @@ SCREENING_MODEL = "sonnet"
 # arms that run the stage's frozen plugin: every run of theirs must carry its plugin_hash
 FROZEN_ARMS = frozenset(name for name, arm in load_arms().items() if arm.uses_frozen_plugin)
 WEEKS = 6
-WEEKLY_STOP_PCT = QuotaPolicy().weekly_stop_pct  # 60 % (owner)
 EXTEND_SEED = 0
-# float slack for "fits exactly" (e.g. a quota that allows precisely 6 weeks)
+# float slack for "fits exactly" (e.g. a pace that allows precisely 6 weeks)
 _EPS = 1e-9
 
 StyleVerdict = Literal["recommend_opt_in", "keep_off", "not_run"]
@@ -130,29 +130,10 @@ def screening_spec(pool: Sequence[Task] | None = None) -> StageSpec:
 SCREENING = screening_spec()
 
 
-@dataclass(frozen=True)
-class QuotaProjection:
-    """From Task 13 calibration: weekly % one run attempt uses, and attempts the window caps
-    allow a week. ``retry_rate`` = extra attempts per scheduled run (infra-fail retries and the
-    one-sided re-runs the gate requires), from the screening ledger; the projection counts
-    ``runs × (1 + retry_rate)`` attempts."""
-
-    pct_per_run_weekly: float
-    runs_per_week: float
-    retry_rate: float = 0.0
-
-    def __post_init__(self) -> None:
-        if not self.pct_per_run_weekly > 0 or not self.runs_per_week > 0:
-            raise ValueError(f"quota projection needs positive values, got {self}")
-        if not self.retry_rate >= 0:
-            raise ValueError(f"retry_rate must be >= 0, got {self.retry_rate}")
-
-    def weekly_runs(self, stop_pct: float = WEEKLY_STOP_PCT) -> float:
-        """Runs per week before the weekly stop or the window caps, whichever binds first."""
-        return min(self.runs_per_week, stop_pct / self.pct_per_run_weekly)
-
-    def weeks_needed(self, runs: int, stop_pct: float = WEEKLY_STOP_PCT) -> float:
-        return runs * (1 + self.retry_rate) / self.weekly_runs(stop_pct)
+def weeks_at_pace(runs: int) -> float:
+    """Weeks to run ``runs`` graded runs at the ``RUN_CAP`` runs-per-five-hour-window pace (D7
+    467-468; retries excluded)."""
+    return runs / (RUN_CAP * (7 * 24 * 3600 / FIVE_HOURS_S))
 
 
 def model_factor(confirmation: ModelPrice, screening: ModelPrice) -> float:
@@ -241,33 +222,44 @@ class DiskProjection:
 
 def fits(
     spec: StageSpec,
-    proj: QuotaProjection,
+    projection: CostProjection,
     disk: DiskProjection,
-    weeks: float = WEEKS,
     *,
-    stop_pct: float = WEEKLY_STOP_PCT,
+    r: int,
+    m: int,
+    cap: int,
+    weeks: float = WEEKS,
     floor_gb: float = DISK_FLOOR_GB,
 ) -> bool:
-    """The whole stage runs within ``weeks`` at the weekly stop and keeps ≥ ``floor_gb`` free."""
-    return not _limits(spec, proj, disk, weeks, stop_pct=stop_pct, floor_gb=floor_gb)
+    """The whole stage fits the confirmation cost cap, runs within ``weeks`` at the pace, and
+    keeps ≥ ``floor_gb`` free."""
+    return not _limits(spec, projection, disk, r=r, m=m, cap=cap, weeks=weeks, floor_gb=floor_gb)
 
 
 def _limits(
     spec: StageSpec,
-    proj: QuotaProjection,
+    projection: CostProjection,
     disk: DiskProjection,
-    weeks: float = WEEKS,
     *,
-    stop_pct: float = WEEKLY_STOP_PCT,
+    r: int,
+    m: int,
+    cap: int,
+    weeks: float = WEEKS,
     floor_gb: float = DISK_FLOOR_GB,
 ) -> list[str]:
     """The limits ``spec`` exceeds, each as a reason naming its numbers (empty: it fits)."""
     out: list[str] = []
-    need = proj.weeks_needed(spec.runs, stop_pct)
-    if need > weeks + _EPS:
+    arms = set(spec.arms)
+    tasks = len(spec.tasks)
+    if not projection.fits(arms, tasks, r=r, m=m, cap=cap):
         out.append(
-            f"quota: {spec.runs} runs need {need:.1f} weeks at the {stop_pct:.0f} % weekly "
-            f"stop (limit {weeks})"
+            f"cost: {len(arms)} arms over {tasks} tasks project "
+            f"{projection.micros(arms, tasks)} + R {r} + M {m} micro-USD over the cap {cap}"
+        )
+    pace = weeks_at_pace(spec.runs)
+    if pace > weeks + _EPS:
+        out.append(
+            f"pace: {spec.runs} runs need {pace:.1f} weeks at {RUN_CAP} runs/window (limit {weeks})"
         )
     left = disk.headroom(spec.runs)
     if left < floor_gb - _EPS:
@@ -331,8 +323,11 @@ def plan_confirmation(
     screen: Summary,
     *,
     pool: Sequence[Task],
-    quota: QuotaProjection,
+    projection: CostProjection,
     disk: DiskProjection,
+    r: int,
+    m: int,
+    cap: int,
     model: str,
     weeks: float = WEEKS,
     extend_seed: int = EXTEND_SEED,
@@ -342,8 +337,8 @@ def plan_confirmation(
 
     ``power_kw`` go to `bench.power.plan` (``n_sim``, ``n_boot``, ``seed``; the dry run uses
     small budgets). Underpowered by pool → the whole pool is scheduled (the best that can be
-    run); underpowered by quota or disk → the planned size; either way only the core arms and
-    the owner decides."""
+    run); over the cost cap, the pace or disk → the planned size; either way only the core arms
+    and the owner decides."""
     flip = power.flip_model(screen)
     plan = power.plan(flip, pool=len(pool), **power_kw)
     mini = [t for t in pool if t.mini]
@@ -366,12 +361,12 @@ def plan_confirmation(
         model=model,
         tasks=tuple(t.instance_id for t in [*mini, *drawn]),
     )
-    bound = _limits(spec, quota, disk, weeks)
+    bound = _limits(spec, projection, disk, r=r, m=m, cap=cap, weeks=weeks)
     if bound:
         verdict = "underpowered"
         reasons.extend(f"core arms do not fit: {b}" for b in bound)
         return ConfirmationPlan(spec, verdict, plan, flip, tuple(reasons))
-    if verdict == "underpowered":  # descriptive extras never take quota from a weak core
+    if verdict == "underpowered":  # descriptive extras never take budget from a weak core
         return ConfirmationPlan(spec, verdict, plan, flip, tuple(reasons))
     n_boot = int(power_kw.get("n_boot", 1000))
     extras = [best_competitor(screen, n_boot=n_boot)]
@@ -380,7 +375,7 @@ def plan_confirmation(
         if arm is None:
             continue
         trial = replace(spec, arms=(*spec.arms, arm))
-        over = _limits(trial, quota, disk, weeks)
+        over = _limits(trial, projection, disk, r=r, m=m, cap=cap, weeks=weeks)
         if over:
             reasons.extend(f"{arm} not added: {b}" for b in over)
             break
@@ -392,13 +387,18 @@ def confirmation_spec(
     screen: Summary,
     *,
     pool: Sequence[Task],
-    quota: QuotaProjection,
+    projection: CostProjection,
     disk: DiskProjection,
+    r: int,
+    m: int,
+    cap: int,
     model: str,
     **kw: Any,
 ) -> tuple[StageSpec, PowerVerdict]:
     """`plan_confirmation` reduced to (spec, verdict)."""
-    p = plan_confirmation(screen, pool=pool, quota=quota, disk=disk, model=model, **kw)
+    p = plan_confirmation(
+        screen, pool=pool, projection=projection, disk=disk, r=r, m=m, cap=cap, model=model, **kw
+    )
     return p.spec, p.verdict
 
 

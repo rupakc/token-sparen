@@ -8,7 +8,7 @@ its first command (``workspace.json``), and holds one campaign id.
 Layout: ``stages/<stage>/`` (``ledger.jsonl``, ``grades.jsonl``, ``anchors.jsonl``,
 ``keys.json``, ``analysis.json``, ``gate.json``), ``frozen/<stage>/`` (the read-only plugin) and
 ``frozen/<stage>.json``, ``grading/`` (``preflight.json``, harness reports), ``power.json`` (the
-confirmation spec and verdict), ``calibration.json`` (quota and disk projections),
+confirmation spec and verdict), ``calibration.json`` (the disk projection),
 ``reports/<stage>/`` (``e4.json``, ``report.md``, figures), ``anchors-git/`` (the clone that
 publishes anchors), ``toolchain/`` and ``templates/`` (Task 13), ``dataset.jsonl``.
 
@@ -48,7 +48,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from bench import rehearse, smoke
+from bench import rehearse, smoke, stages
 from bench import scheduler as sc
 from bench.anchors import (
     ANCHOR_KEYS,
@@ -102,12 +102,6 @@ from bench.proxy import Upstream
 from bench.proxy_factory import ProxyFactory, RunNotOpened
 from bench.proxy_gate import HandOver
 from bench.proxy_policy import PolicyError, load_policy
-from bench.quota import (
-    FIVE_HOURS_S,
-    Account,
-    QuotaPolicy,
-    per_run_weekly_pct,
-)
 from bench.report import ReportError, build_report
 from bench.report import publish as publish_report
 from bench.stages import (
@@ -116,7 +110,6 @@ from bench.stages import (
     ConfirmationPlan,
     DiskProjection,
     PlanError,
-    QuotaProjection,
     StageSpec,
     plan_confirmation,
     read_plan,
@@ -137,6 +130,8 @@ DRY_N_BOOT = 200
 DRY_N_SIM = 50
 DRY_MODEL = "claude-sonnet-4-6"  # the fake agent echoes ``--model``; must be priced
 DRY_CLAUDE_CODE_VERSION = "0.0.0-fake"  # `bench/fixtures/fake/agent.py` VERSION
+# the scripted per-arm charge-per-task (micro-USD) of a dry power step (no budget journal to read)
+DRY_CHARGE_PER_TASK_MICRO = 1000
 DRY_SCREENING_ARMS = ("baseline", "concise", "token-sparen", "ts-style")
 # deterministic agent failures of the dry run (so the statistics see discordant pairs)
 DRY_FAILS = frozenset(
@@ -1164,13 +1159,12 @@ def analyse(ws: Workspace, stage: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- power
 
 
-def _calibration(ws: Workspace) -> tuple[QuotaProjection, DiskProjection]:
+def _calibration(ws: Workspace) -> DiskProjection:
     path = ws.root / "calibration.json"
     if ws.dry_run and not path.is_file():
         _write_json(
             path,
             {
-                "quota": {"pct_per_run_weekly": 2.5, "runs_per_week": 4 * 7 * 24 / 5},
                 "disk": {
                     "gb_per_image": 1.0,
                     "gb_kept": 0.0,
@@ -1182,16 +1176,25 @@ def _calibration(ws: Workspace) -> tuple[QuotaProjection, DiskProjection]:
         )
     doc = _read_json(path, "calibration")
     try:
-        return QuotaProjection(**doc["quota"]), DiskProjection(**doc["disk"])
+        return DiskProjection(**doc["disk"])
     except (KeyError, TypeError, ValueError) as exc:
         raise CliError(f"malformed calibration: {exc}") from exc
 
 
 def power_step(ws: Workspace) -> dict[str, Any]:
+    from bench import budget_cli, streamjson  # lazy: budget_cli imports cli at module load
+
     screen = summarise_ledger(ws.ledger("screening"), stage="screening")
     if ws.dry_run:
         pool: list[Task] = list(FAKE_TASKS)
         kw: dict[str, Any] = {"n_sim": DRY_N_SIM, "n_boot": DRY_N_BOOT, "seed": 0}
+        disk = _calibration(ws)
+        # scripted: no budget journal to read, so every screening arm gets the same charge and
+        # the cap is large with small R/M so the dry plan always fits (DRY_MODEL prices both sides)
+        charges = {arm: DRY_CHARGE_PER_TASK_MICRO for arm in screen.arms}
+        projection = stages.CostProjection(charges, 1.0)
+        cap, R, M = 10**15, 10**6, 10**6
+        model = "set-at-first-run"
     else:
         ok = preflight_ok(ws.grading)
         pool = [t for t in load_pool() if t.instance_id in ok]
@@ -1202,13 +1205,49 @@ def power_step(ws: Workspace) -> dict[str, Any]:
                 "calibration.json predates the screening's last run: run `python -m bench "
                 "calibrate` again after screening, then `power`"
             )
-    quota, disk = _calibration(ws)
+        disk = _calibration(ws)
+        try:
+            state = Budget(ws.account).view()
+        except JournalError as exc:
+            raise CliError(f"the budget is not ready (run budget init/authorise): {exc}") from exc
+        campaign = budget_cli._campaign_for_workspace(state, ws)
+        if campaign is None:
+            raise CliError("this workspace has no budget campaign; run `budget init` first")
+        if "confirmation" not in campaign.authorised:
+            raise CliError("authorise the confirmation scope before power")
+        cap = campaign.authorised["confirmation"]["cap"]
+        R = campaign.authorised["confirmation"]["r"]
+        conf_policy = load_policy(budget_cli._policy_path(), "confirmation")
+        M = conf_policy.max_reservation
+        model = conf_policy.model
+        try:
+            charges = stages.screening_charges(state)
+        except ValueError as exc:
+            raise CliError(f"power step: {exc}") from exc
+        screen_prices = next(iter(campaign.fixed["screening"]["prices"].values()))
+        factor = stages.model_factor(
+            streamjson.price_for(model), streamjson.ModelPrice(**screen_prices)
+        )
+        projection = stages.CostProjection(charges, factor)
     try:
         cp = plan_confirmation(
-            screen, pool=pool, quota=quota, disk=disk, model="set-at-first-run", **kw
+            screen,
+            pool=pool,
+            projection=projection,
+            disk=disk,
+            r=R,
+            m=M,
+            cap=cap,
+            model=model,
+            **kw,
         )
     except ValueError as exc:
         raise CliError(f"power step: {exc}") from exc
+    # the hard cost gate (spec 794 "cannot be recorded"): an over-cap plan is not written at all
+    if not projection.fits(set(cp.spec.arms), len(cp.spec.tasks), r=R, m=M, cap=cap):
+        raise CliError(
+            "the plan is too expensive for the cap; raise it and run power again, or stop"
+        )
     doc = {
         "spec": {
             "arms": list(cp.spec.arms),
@@ -1219,7 +1258,7 @@ def power_step(ws: Workspace) -> dict[str, Any]:
         "power": asdict(cp.power),
         "flip": asdict(cp.flip),
         "reasons": list(cp.reasons),
-        "weeks_needed": quota.weeks_needed(cp.spec.runs),
+        "weeks_at_pace": stages.weeks_at_pace(cp.spec.runs),
         "runs": cp.spec.runs,
     }
     path = ws.root / "power.json"
@@ -1536,18 +1575,6 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         _calibration(ws)
         print("calibration: scripted (dry run)")
         return 0
-    account = Account(ws.account)
-    policy = QuotaPolicy()
-    pct = args.pct_per_run or per_run_weekly_pct(account.readings(), account.starts(), policy)
-    runs = args.runs_per_week or policy.max_runs_per_window * 7 * 24 * 3600 / FIVE_HOURS_S
-    retry = args.retry_rate
-    if retry is None:
-        retry = 0.0
-        if ws.ledger_path("screening").is_file():
-            led = ws.ledger("screening")
-            ends = sum(1 for _ in led.iter_kind("end"))
-            finals = len(led.finals(stage="screening"))
-            retry = max(0.0, ends / finals - 1) if finals else 0.0
     last_end = _last_end(ws, "screening")
     disk = [args.gb_per_image, args.gb_kept, args.gb_per_run]
     if any(v is None for v in disk):
@@ -1557,7 +1584,6 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         _require_benchmark_host()
         free = DockerBackend(ws.root / "toolchain", ws.root / "templates").free_disk_gb()
     doc = {
-        "quota": {"pct_per_run_weekly": pct, "runs_per_week": runs, "retry_rate": retry},
         "disk": {
             "gb_per_image": args.gb_per_image,
             "gb_kept": args.gb_kept,
@@ -1844,8 +1870,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ref", required=True)
     p.set_defaults(fn=cmd_freeze)
 
-    p = sub.add_parser("calibrate", parents=[common], help="quota and disk projections")
-    for name in ("pct-per-run", "runs-per-week", "retry-rate", "gb-per-image", "gb-kept"):
+    p = sub.add_parser("calibrate", parents=[common], help="the disk projection")
+    for name in ("gb-per-image", "gb-kept"):
         p.add_argument(f"--{name}", type=float)
     p.add_argument("--gb-per-run", type=float)
     p.add_argument("--free-gb", type=float)

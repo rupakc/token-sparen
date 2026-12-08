@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -18,7 +19,18 @@ from tests.bench.test_gate import HASH, Store, make_ledger, persist
 
 # small simulation budgets keep the suite fast (the controller-run power step uses the defaults)
 FAST: dict[str, Any] = {"n_sim": 60, "n_boot": 120}
-ROOMY_QUOTA = stages.QuotaProjection(pct_per_run_weekly=0.01, runs_per_week=1e6)
+# a roomy cost projection with a cap/R/M that never bind, so the pace and disk drive these tests
+_ARMS = set(stages.SCREENING_ARMS) | set(stages.COMPETITORS) | {stages.STYLE_ARM}
+ROOMY_CAP = 10**15
+
+
+def _proj(per_task: int = 1, factor: float = 1.0) -> stages.CostProjection:
+    return stages.CostProjection({a: per_task for a in _ARMS}, factor)
+
+
+ROOMY_PROJ = _proj()
+# the cost keywords for confirmation_spec/plan_confirmation/fits when cost should never bind
+ROOMY: dict[str, Any] = {"projection": ROOMY_PROJ, "r": 0, "m": 0, "cap": ROOMY_CAP}
 ROOMY_DISK = stages.DiskProjection(gb_per_image=5.0, gb_kept=100.0, free_gb=1000.0, gb_per_run=0.0)
 
 
@@ -100,7 +112,7 @@ def test_screening_spec() -> None:
 def test_size_from_power() -> None:
     pool = _pool(300)
     spec, verdict = stages.confirmation_spec(
-        SCREEN, pool=pool, quota=ROOMY_QUOTA, disk=ROOMY_DISK, model="m-1", **FAST
+        SCREEN, pool=pool, disk=ROOMY_DISK, model="m-1", **ROOMY, **FAST
     )
     plan = power.plan(power.flip_model(SCREEN), pool=len(pool), **FAST)
     assert verdict == "powered" and plan.verdict == "powered"
@@ -111,46 +123,47 @@ def test_size_from_power() -> None:
     assert len(set(spec.tasks)) == len(spec.tasks)
     assert spec.name == "confirmation" and spec.seeds == (0,) and spec.model == "m-1"
     full = stages.plan_confirmation(
-        SCREEN, pool=pool, quota=ROOMY_QUOTA, disk=ROOMY_DISK, model="m-1", **FAST
+        SCREEN, pool=pool, disk=ROOMY_DISK, model="m-1", **ROOMY, **FAST
     )
     assert full.spec == spec and full.power.as_e4()["required_tasks"] == len(spec.tasks)
     assert full.as_e4() == full.power.as_e4() | {"verdict": "powered"}
     # deterministic: the same screening, pool and seed give the same task list
     again, _ = stages.confirmation_spec(
-        SCREEN, pool=pool, quota=ROOMY_QUOTA, disk=ROOMY_DISK, model="m-1", **FAST
+        SCREEN, pool=pool, disk=ROOMY_DISK, model="m-1", **ROOMY, **FAST
     )
     assert again == spec
 
 
-def test_confirmation_core_arms_then_quota_extras() -> None:
+def test_confirmation_core_arms_then_cost_extras() -> None:
     pool = _pool(300)
     kw: dict[str, Any] = {"pool": pool, "disk": ROOMY_DISK, "model": "m", **FAST}
-    spec, verdict = stages.confirmation_spec(SCREEN, quota=ROOMY_QUOTA, **kw)
+    spec, verdict = stages.confirmation_spec(SCREEN, **ROOMY, **kw)
     assert verdict == "powered"
     assert spec.arms == ("baseline", "token-sparen", "rtk", "ts-style")
     assert spec.optional_arms == ()
     n = len(spec.tasks)
+    per_arm = math.ceil(1.5 * n)  # one arm's projected micros at per_task=1, factor 1.0
 
-    def quota_for(arms: int) -> stages.QuotaProjection:  # exactly `arms` arms fit 6 weeks
-        return stages.QuotaProjection(pct_per_run_weekly=0.01, runs_per_week=n * arms / 6)
+    def cost_for(arms: int) -> dict[str, Any]:  # a cap that fits exactly `arms` arms
+        return {"projection": _proj(), "r": 0, "m": 0, "cap": arms * per_arm}
 
-    assert stages.confirmation_spec(SCREEN, quota=quota_for(3), **kw)[0].arms == (
+    assert stages.confirmation_spec(SCREEN, **cost_for(3), **kw)[0].arms == (
         "baseline", "token-sparen", "rtk",
     )  # fmt: skip
-    core, v2 = stages.confirmation_spec(SCREEN, quota=quota_for(2), **kw)
+    core, v2 = stages.confirmation_spec(SCREEN, **cost_for(2), **kw)
     assert core.arms == ("baseline", "token-sparen") and v2 == "powered"
-    # the 60 % weekly stop bounds the runs per week: 60 / 0.6 = 100 runs a week
-    slow = stages.QuotaProjection(pct_per_run_weekly=60 / (n * 3 / 6), runs_per_week=1e6)
-    assert stages.confirmation_spec(SCREEN, quota=slow, **kw)[0].arms[-1] == "rtk"
+    # the pace limit can bind instead of cost: exactly three arms' runs fit six weeks
+    slow: dict[str, Any] = {**ROOMY, "weeks": stages.weeks_at_pace(3 * n)}
+    assert stages.confirmation_spec(SCREEN, **slow, **kw)[0].arms[-1] == "rtk"
     # no eligible competitor → ts-style still considered; failed style screening → not added
     no_comp = _screen(headroom=(0.4, 5), ts_style=(0.6, 0))
-    assert stages.confirmation_spec(no_comp, quota=ROOMY_QUOTA, **kw)[0].arms == (
+    assert stages.confirmation_spec(no_comp, **ROOMY, **kw)[0].arms == (
         "baseline", "token-sparen", "ts-style",
     )  # fmt: skip
     dear_style = _screen(rtk=(0.6, 0), ts_style=(0.9, 0))  # 0.9/0.8 > 1 vs token-sparen
     assert stages.best_competitor(dear_style, n_boot=50) == "rtk"
     assert not stages.style_screen_held(dear_style, n_boot=50)
-    assert stages.confirmation_spec(dear_style, quota=ROOMY_QUOTA, **kw)[0].arms == (
+    assert stages.confirmation_spec(dear_style, **ROOMY, **kw)[0].arms == (
         "baseline", "token-sparen", "rtk",
     )  # fmt: skip
     worse_style = _screen(ts_style=(0.5, 4))  # 4/44 below token-sparen → rule not held
@@ -158,47 +171,49 @@ def test_confirmation_core_arms_then_quota_extras() -> None:
     assert stages.best_competitor(SCREEN, n_boot=50) == "rtk"
 
 
-def test_underpowered_when_pool_or_quota_short() -> None:
+def test_underpowered_when_pool_or_cost_short() -> None:
     small = _pool(70)  # below the 80-task planning floor: no size reaches 80 %
     spec, verdict = stages.confirmation_spec(
-        SCREEN, pool=small, quota=ROOMY_QUOTA, disk=ROOMY_DISK, model="m", **FAST
+        SCREEN, pool=small, disk=ROOMY_DISK, model="m", **ROOMY, **FAST
     )
     assert verdict == "underpowered"
     assert spec.arms == ("baseline", "token-sparen")
     assert len(spec.tasks) == 70  # the whole pool is the best that can be run
-    plan = stages.plan_confirmation(
-        SCREEN, pool=small, quota=ROOMY_QUOTA, disk=ROOMY_DISK, model="m", **FAST
-    )
+    plan = stages.plan_confirmation(SCREEN, pool=small, disk=ROOMY_DISK, model="m", **ROOMY, **FAST)
     assert plan.as_e4()["verdict"] == "underpowered"
     assert any("pool" in r for r in plan.reasons)
 
-    tight = stages.QuotaProjection(pct_per_run_weekly=0.01, runs_per_week=10)
+    # a cap too small even for one arm: the core does not fit on cost
+    tight: dict[str, Any] = {"projection": _proj(), "r": 0, "m": 0, "cap": 1}
     spec, verdict = stages.confirmation_spec(
-        SCREEN, pool=_pool(300), quota=tight, disk=ROOMY_DISK, model="m", **FAST
+        SCREEN, pool=_pool(300), disk=ROOMY_DISK, model="m", **tight, **FAST
     )
     assert verdict == "underpowered"
     assert spec.arms == ("baseline", "token-sparen")  # no extras when the core does not fit
     plan = stages.plan_confirmation(
-        SCREEN, pool=_pool(300), quota=tight, disk=ROOMY_DISK, model="m", **FAST
+        SCREEN, pool=_pool(300), disk=ROOMY_DISK, model="m", **tight, **FAST
     )
     assert plan.as_e4()["verdict"] == "underpowered" and plan.power.verdict == "powered"
-    assert any("quota" in r for r in plan.reasons)
+    assert any("cost" in r for r in plan.reasons)
 
 
 def test_disk_projection_in_sizing() -> None:
     spec = replace(stages.SCREENING, arms=("baseline", "token-sparen"), tasks=("a", "b"))
     assert spec.runs == 4
+    cost: dict[str, Any] = {"r": 0, "m": 0, "cap": ROOMY_CAP}
     # free − kept − one live image − growth ≥ 30 GB
     ok = stages.DiskProjection(gb_per_image=10, gb_kept=60, free_gb=100, gb_per_run=0)
-    assert stages.fits(spec, ROOMY_QUOTA, ok)
-    assert not stages.fits(spec, ROOMY_QUOTA, replace(ok, free_gb=99.9))
-    assert not stages.fits(spec, ROOMY_QUOTA, replace(ok, gb_per_run=0.1))
-    assert stages.fits(spec, ROOMY_QUOTA, replace(ok, free_gb=100.5, gb_per_run=0.1))
-    assert stages.fits(spec, stages.QuotaProjection(0.01, 4 / 6), ok)
-    assert not stages.fits(spec, stages.QuotaProjection(0.01, 4 / 6), ok, weeks=5)
+    assert stages.fits(spec, ROOMY_PROJ, ok, **cost)
+    assert not stages.fits(spec, ROOMY_PROJ, replace(ok, free_gb=99.9), **cost)
+    assert not stages.fits(spec, ROOMY_PROJ, replace(ok, gb_per_run=0.1), **cost)
+    assert stages.fits(spec, ROOMY_PROJ, replace(ok, free_gb=100.5, gb_per_run=0.1), **cost)
+    # the pace limit binds at its boundary: four runs fit exactly weeks_at_pace(4), not just under
+    w = stages.weeks_at_pace(spec.runs)
+    assert stages.fits(spec, ROOMY_PROJ, ok, weeks=w, **cost)
+    assert not stages.fits(spec, ROOMY_PROJ, ok, weeks=w - 1e-6, **cost)
 
     pool = _pool(300)
-    kw: dict[str, Any] = {"pool": pool, "quota": ROOMY_QUOTA, "model": "m", **FAST}
+    kw: dict[str, Any] = {"pool": pool, "model": "m", **ROOMY, **FAST}
     full, _ = stages.confirmation_spec(SCREEN, disk=ROOMY_DISK, **kw)
     n = len(full.tasks)
     # workspace growth: enough disk for the core arms only
@@ -214,14 +229,12 @@ def test_disk_projection_in_sizing() -> None:
 
 def test_projection_validation() -> None:
     with pytest.raises(ValueError):
-        stages.QuotaProjection(pct_per_run_weekly=0, runs_per_week=10)
-    with pytest.raises(ValueError):
-        stages.QuotaProjection(pct_per_run_weekly=1, runs_per_week=-1)
-    with pytest.raises(ValueError):
         stages.DiskProjection(gb_per_image=-1, gb_kept=0, free_gb=10, gb_per_run=0)
-    q = stages.QuotaProjection(pct_per_run_weekly=2.5, runs_per_week=100)
-    assert q.weekly_runs() == 24  # 60 % stop / 2.5 % per run
-    assert q.weeks_needed(48) == 2
+    # the pace: RUN_CAP graded runs a window, so RUN_CAP runs take exactly one window of the week
+    assert stages.weeks_at_pace(0) == 0.0
+    assert stages.weeks_at_pace(stages.RUN_CAP) == pytest.approx(
+        stages.FIVE_HOURS_S / (7 * 24 * 3600)
+    )
 
 
 def _confirm(n: int = 100, **arms: tuple[float, int]) -> Summary:
@@ -357,21 +370,15 @@ def test_plan_refused_after_runs_or_on_mismatch(tmp_path: Path) -> None:
         stages.read_plan(two)
 
 
-def test_quota_retry_inflation_and_bound_reason() -> None:
-    """Minors M2/M3: retries inflate the projection; the reason names the binding limit."""
-    q = stages.QuotaProjection(pct_per_run_weekly=2.5, runs_per_week=100, retry_rate=0.5)
-    assert q.weeks_needed(48) == 3  # 72 attempts at 24 a week
+def test_cost_and_disk_bound_reasons() -> None:
+    """The bound reason names the limit that binds (cost vs disk), each in isolation."""
     pool = _pool(300)
-    tight = stages.QuotaProjection(pct_per_run_weekly=0.01, runs_per_week=10)
-    plan = stages.plan_confirmation(
-        SCREEN, pool=pool, quota=tight, disk=ROOMY_DISK, model="m", **FAST
-    )
-    assert any("quota" in r for r in plan.reasons) and not any("disk" in r for r in plan.reasons)
+    tight: dict[str, Any] = {"projection": _proj(), "r": 0, "m": 0, "cap": 1}
+    plan = stages.plan_confirmation(SCREEN, pool=pool, disk=ROOMY_DISK, model="m", **tight, **FAST)
+    assert any("cost" in r for r in plan.reasons) and not any("disk" in r for r in plan.reasons)
     small_disk = stages.DiskProjection(gb_per_image=5, gb_kept=100, free_gb=130, gb_per_run=0)
-    plan = stages.plan_confirmation(
-        SCREEN, pool=pool, quota=ROOMY_QUOTA, disk=small_disk, model="m", **FAST
-    )
-    assert any("disk" in r for r in plan.reasons) and not any("quota" in r for r in plan.reasons)
+    plan = stages.plan_confirmation(SCREEN, pool=pool, disk=small_disk, model="m", **ROOMY, **FAST)
+    assert any("disk" in r for r in plan.reasons) and not any("cost" in r for r in plan.reasons)
 
 
 # --- the D7 cost projection + model factor (Task A) --------------------------------------------
