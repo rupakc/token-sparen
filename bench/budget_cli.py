@@ -221,6 +221,54 @@ def add_parser(sub: Any, common: argparse.ArgumentParser) -> None:
     clear.add_argument("--reason", required=True)
     clear.set_defaults(fn=cmd_budget)
 
+    rec = verbs.add_parser("reconcile", parents=[common], help="record the Console total (D9)")
+    rec.add_argument("--campaign", required=True)
+    rec.add_argument("--checkpoint", required=True, choices=sorted(bd.CHECKPOINTS))
+    rec.add_argument("--console-usd", required=True, help="the Console total in USD since creation")
+    rec.add_argument("--correction", help="correct this checkpoint's one failed record")
+    rec.set_defaults(fn=cmd_budget)
+
+
+def cmd_budget_reconcile(args: argparse.Namespace) -> int:
+    account = require_real_state(os.environ)
+    ws = cli.open_workspace(args)
+    cli._require_harness(ws)  # the pinned harness clone, like the other real commands (spec l.369)
+    if _budget_state(ws, account) != "ready":
+        raise CliError("budget reconcile needs a ready campaign with no open run")
+    console = _micro_usd(args.console_usd, "--console-usd")
+    correction = args.correction
+
+    def build(state: State) -> dict[str, Any]:
+        bid = _bound_budget_id(state, ws, args.campaign)
+        runs = [r for r in state.runs.values() if r.budget_id == bid]
+        known, estimated = sum(r.known for r in runs), sum(r.estimated for r in runs)
+        closed = state.closed.get(bid, [])
+        if not closed:
+            raise CliError("no closed run to reconcile yet")
+        return {
+            "kind": "reconcile",
+            "budget_id": bid,
+            "reconcile_id": new_id(),
+            "checkpoint": args.checkpoint,
+            "console": console,
+            "last_run": closed[-1],
+            "passed": bd.reconcile_passes(known, estimated, console),
+            "correction": correction,
+            "corrects": state.campaigns[bid].failed_reconcile if correction is not None else None,
+        }
+
+    try:
+        rec = Budget(account).write(build)
+    except JournalError as exc:
+        raise CliError(f"budget reconcile refused: {exc}") from exc
+    assert rec is not None
+    if rec["passed"]:
+        print(f"budget reconcile: {args.checkpoint} passed")
+        return 0
+    print(f"budget reconcile: {args.checkpoint} FAILED — correct it once with --correction, or a")
+    print("                  failed correction ends the campaign (D5)")
+    return 0
+
 
 def cmd_budget(args: argparse.Namespace) -> int:
     handlers = {
@@ -229,6 +277,7 @@ def cmd_budget(args: argparse.Namespace) -> int:
         "status": cmd_budget_status,
         "end-campaign": cmd_budget_end_campaign,
         "clear-stop": cmd_budget_clear_stop,
+        "reconcile": cmd_budget_reconcile,
     }
     return handlers[args.verb](args)
 

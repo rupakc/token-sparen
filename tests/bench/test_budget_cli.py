@@ -956,3 +956,95 @@ def test_refuse_preflight_if_fixed_refuses_once_screening_is_fixed(
     cli._fix_screening(ws, dict(_HEADER), ("baseline",), ["m5/screening/baseline/0/t"])
     with pytest.raises(CliError, match="screening is fixed"):
         cli._refuse_preflight_if_fixed(ws)
+
+
+# --- budget reconcile verb (D9d) --------------------------------------------------------------
+
+
+def _seed_closed_run(account: Path, bid: str, known_micro: int) -> str:
+    """A ready campaign with one closed smoke-screening run carrying a `known_micro` charge."""
+    b = Budget(account)
+    if "smoke-screening" not in b.view().campaigns[bid].authorised:
+        b.write(
+            lambda s: {
+                "kind": "authorise",
+                "budget_id": bid,
+                "scope": "smoke-screening",
+                "cap": 10**7,
+                "r": 100,
+                "provider_limit": 10**9,
+                "price_date": "2026-11-30",
+                "price_sha256": budget_cli._price_sha256(),
+                "policy_sha256": "a" * 64,
+                "global_inference": True,
+                "no_priority_tier": True,
+            }
+        )
+    run_id, req = new_id(), new_id()
+    b.write(
+        lambda s: {
+            "kind": "run_open",
+            "budget_id": bid,
+            "run_id": run_id,
+            "scope": "smoke-screening",
+            "key_id": "m5/smoke-screening/baseline/0/t",
+            "attempt": 1,
+            "run_dir": f"r/{run_id[-6:]}",
+            "r": 100,
+            "m": 10**6,
+            "rehearsal_id": _sha("r"),
+            "fingerprint": "f" * 16,
+        }
+    )
+    b.write(
+        lambda s: {
+            "kind": "reserve",
+            "budget_id": bid,
+            "run_id": run_id,
+            "request_id": req,
+            "model": "claude-sonnet-5-5",
+            "amount": known_micro,
+        }
+    )
+    b.write(
+        lambda s: {
+            "kind": "settle",
+            "budget_id": bid,
+            "run_id": run_id,
+            "request_id": req,
+            "amount": known_micro,
+            "cost": "known",
+            "reason": "ok",
+            "usage": {"input_tokens": 1},
+        }
+    )
+    b.write(lambda s: {"kind": "run_close", "budget_id": bid, "run_id": run_id})
+    return run_id
+
+
+def test_budget_reconcile_records_a_passing_checkpoint(home: Path, tmp_path: Path) -> None:
+    account, ws = _account(home), _ws(tmp_path)
+    bid = _seed_ready(account, ws)
+    _seed_closed_run(account, bid, 5000)  # $0.005 known
+    out = ["--campaign", "m5", "--out", str(ws.root)]
+    rc = cli.main(
+        ["budget", "reconcile", "--checkpoint", "smokes-screening", "--console-usd", "0.005", *out]
+    )
+    assert rc == 0
+    recs = Budget(account).view().reconciles
+    assert recs[-1]["checkpoint"] == "smokes-screening" and recs[-1]["passed"]
+
+
+def test_budget_reconcile_failed_then_corrected(home: Path, tmp_path: Path) -> None:
+    account, ws = _account(home), _ws(tmp_path)
+    bid = _seed_ready(account, ws)
+    _seed_closed_run(account, bid, 5000)
+    out = ["--campaign", "m5", "--out", str(ws.root)]
+    base = ["budget", "reconcile", "--checkpoint", "smokes-screening"]
+    assert cli.main([*base, "--console-usd", "1.00", *out]) == 0  # wildly off -> FAILED (recorded)
+    assert Budget(account).view().campaigns[bid].failed_reconcile is not None
+    assert (
+        cli.main([*base, "--console-usd", "0.005", *out]) == 2
+    )  # a bare repeat needs a correction
+    assert cli.main([*base, "--console-usd", "0.005", "--correction", "re-read", *out]) == 0
+    assert Budget(account).view().campaigns[bid].failed_reconcile is None

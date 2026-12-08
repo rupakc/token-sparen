@@ -33,6 +33,7 @@ or a real campaign (fixed by its first command) and holds one campaign.
 | `budget status` | per campaign: scopes (cap/spent/R), uncleared stops, whether a run is open, the ended flag; no secrets; works on a new or broken state with a warning |
 | `budget end-campaign --campaign ID --reason TEXT` | end a campaign for good (takes the account lock, then the journal; needs no open run) |
 | `budget clear-stop --campaign ID --stop ID --reason TEXT` | clear one stop (needs no open run; a retired key stays retired) |
+| `budget reconcile --campaign ID --checkpoint NAME --console-usd X [--correction TEXT]` | record the Console total at a checkpoint (`baseline-smoke-S`, `smokes-S`, `screening`, `confirmation`); passes if `known − tol ≤ X ≤ known + estimated + tol` (tol = max($0.01, 1 %)); a failed checkpoint may be corrected once |
 
 Exit codes of `run`: `0` complete, `3` weekly stop, `4` five-hour wait, `5` incomplete, `6`
 breaker, `7` auth, `8` token leak, `9` frozen plugin changed, `10` disk floor; `2` a refusal and
