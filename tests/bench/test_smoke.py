@@ -185,3 +185,26 @@ def test_n_counts_run_open_over_all_rehearsal_ids() -> None:
     # though it is not an attempt against THIS id (so no retry flag is needed).
     st = _state(_run("r1", rehearsal_id="b" * 64))
     assert _attempt(st) == 2
+
+
+# --- paths / key id (Task 3b, the stage asymmetry) --------------------------------------------
+
+
+def test_smoke_key_id_carries_the_smoke_scope() -> None:
+    assert smoke.smoke_key_id("C", "screening", "baseline") == (
+        "C/smoke-screening/baseline/0/django__django-9296"
+    )
+
+
+def test_smoke_paths_key_id_uses_the_scope_but_dirs_use_the_bare_stage() -> None:
+    from pathlib import Path
+
+    p = smoke.smoke_paths(
+        Path("/w"), campaign="C", stage="screening", arm="baseline", rehearsal_id="a" * 64, n=2
+    )
+    assert p.scope == "smoke-screening"
+    assert p.key_id == "C/smoke-screening/baseline/0/django__django-9296"
+    # the run dir and result file use the BARE stage, not the smoke- scope
+    assert p.run_dir == Path("/w/smoke/runs/screening/baseline/a2")
+    assert p.state_in == Path("/w/smoke/runs/screening/baseline/state-in-a2")
+    assert p.result_path == Path(f"/w/smoke/screening/baseline-{'a' * 64}-2.json")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,37 @@ MEASURED_ARMS = frozenset({"baseline", "token-sparen"})
 # a status is a clean smoke if ok, or agent_fail other than these two (spec 1057)
 _UNCLEAN_AGENT_FAIL = frozenset({"budget", "timeout"})
 HANDOVER_EXIT = 13  # D1: a hand-over leaves the run open; no smoke_result is written
+
+
+def smoke_key_id(campaign: str, stage: str, arm: str) -> str:
+    """The smoke's run key id (spec 1037): it carries the ``smoke-<stage>`` SCOPE in segment 2, so
+    its budget/attempt namespace stays separate from the real run's ``<stage>``."""
+    return f"{campaign}/smoke-{stage}/{arm}/0/{SMOKE_TASK}"
+
+
+@dataclass(frozen=True)
+class SmokePaths:
+    scope: str
+    key_id: str
+    run_dir: Path
+    state_in: Path
+    result_path: Path
+
+
+def smoke_paths(
+    workspace: Path, *, campaign: str, stage: str, arm: str, rehearsal_id: str, n: int
+) -> SmokePaths:
+    """The scope, key id and on-disk paths of a smoke (spec 1037-1041). The key id carries the
+    ``smoke-<stage>`` scope, while the run directory and the result file use the bare ``<stage>``:
+    ``<W>/smoke/runs/<stage>/<arm>/a<n>`` and ``<W>/smoke/<stage>/<arm>-<rid>-<n>.json``."""
+    run_dir = workspace / "smoke" / "runs" / stage / arm / f"a{n}"
+    return SmokePaths(
+        scope=f"smoke-{stage}",
+        key_id=smoke_key_id(campaign, stage, arm),
+        run_dir=run_dir,
+        state_in=run_dir.parent / f"state-in-a{n}",
+        result_path=workspace / "smoke" / stage / f"{arm}-{rehearsal_id}-{n}.json",
+    )
 
 
 def cost_mismatch(proxy: Mapping[str, Any]) -> str | None:
@@ -157,7 +189,11 @@ def run_smoke(
         (r for r in state.runs.values() if r.key_id == req.key_id and r.attempt == req.attempt),
         None,
     )
-    if run is not None:
+    if run is None:
+        # spec 1056: a smoke with no smoke_result record (here, no run to attach one to) is not
+        # clean. Only reachable if the backend returned an outcome without an open run.
+        clean, reasons = False, [*reasons, "no run record for the smoke; it cannot be clean"]
+    else:
         try:
             budget.write(
                 lambda _s: {
@@ -171,12 +207,23 @@ def run_smoke(
             )
         except RecordRefused as exc:
             clean, reasons = False, [*reasons, f"the smoke_result record was refused: {exc}"]
-    _write_result(result_path, outcome, req, clean=clean, reasons=reasons)
+    # For a competitor arm the cost comparison is only reported, never enforced (spec 1060): the
+    # mismatch reason (if any) goes in the JSON copy, never in the clean verdict.
+    cost_note = (
+        cost_mismatch(outcome.d6.proxy) if not cost_must_match and outcome.d6 is not None else None
+    )
+    _write_result(result_path, outcome, req, clean=clean, reasons=reasons, cost_note=cost_note)
     return 0 if clean else 1
 
 
 def _write_result(
-    path: Path, outcome: RunOutcome, req: RunRequest, *, clean: bool, reasons: list[str]
+    path: Path,
+    outcome: RunOutcome,
+    req: RunRequest,
+    *,
+    clean: bool,
+    reasons: list[str],
+    cost_note: str | None = None,
 ) -> None:
     """The readable JSON copy of a smoke (spec 1055: only a copy; the journal record decides)."""
     summary: dict[str, Any] = {
@@ -192,5 +239,7 @@ def _write_result(
         summary["cost"] = {
             k: outcome.d6.proxy.get(k) for k in ("known", "estimated", "client_cost")
         }
+    if cost_note is not None:  # a competitor arm's reported-only cost comparison
+        summary["cost_note"] = cost_note
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")

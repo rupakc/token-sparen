@@ -1620,19 +1620,20 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     except PolicyError as exc:
         raise CliError(f"the proxy policy for {stage} is not ready: {exc}") from exc
     rid = rehearse.read_check_id(ws.root, stage, arm)
-    key_id = f"{ws.campaign}/smoke-{stage}/{arm}/0/{smoke.SMOKE_TASK}"
     n = smoke.smoke_attempt(
         state,
         budget_id=campaign.budget_id,
-        key_id=key_id,
+        key_id=smoke.smoke_key_id(ws.campaign, stage, arm),
         rehearsal_id=rid,
         is_baseline=arm == "baseline",
         owner_approved_baseline=args.owner_approved_baseline,
         owner_approved_retry=args.owner_approved_retry,
     )
-    scope = f"smoke-{stage}"
+    paths = smoke.smoke_paths(
+        ws.root, campaign=ws.campaign, stage=stage, arm=arm, rehearsal_id=rid, n=n
+    )
     factory = ProxyFactory(
-        key, budget, campaign.budget_id, scope, policy, state.salt,
+        key, budget, campaign.budget_id, paths.scope, policy, state.salt,
         workspace=ws.root, upstream=Upstream(),
     )  # fmt: skip
     environ = {k: v for k, v in os.environ.items() if k not in CREDENTIAL_VARS}
@@ -1649,31 +1650,28 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     except PoolError as exc:
         raise CliError(f"dataset: {exc} (run `python -m bench prepare dataset`)") from exc
     settings = sc.RunSettings()
-    run_dir = ws.root / "smoke" / "runs" / stage / arm / f"a{n}"
-    state_in = run_dir.parent / f"state-in-a{n}"
-    state_in.mkdir(parents=True, exist_ok=True, mode=0o700)
+    paths.state_in.mkdir(parents=True, exist_ok=True, mode=0o700)
     req = _RunRequest(
         task=task,
         arm=registry[arm],
         seed=0,
-        stage=scope,
+        stage=paths.scope,
         model=policy.model,
         effort=settings.effort,
         max_turns=settings.max_turns,
         timeout_s=settings.timeout_s,
-        state_in=state_in,
-        run_dir=run_dir,
+        state_in=paths.state_in,
+        run_dir=paths.run_dir,
         frozen=frozen if registry[arm].uses_frozen_plugin else None,
         attempt=n,
         campaign=ws.campaign,
         problem_statement=str(rows.get(smoke.SMOKE_TASK, {}).get("problem_statement", "")),
         rehearsal_id=rid,
     )
-    result = ws.root / "smoke" / stage / f"{arm}-{rid}-{n}.json"
     return smoke.run_smoke(
         budget, backend, req,
         planned_model=policy.model, planned_version=version,
-        cost_must_match=arm in smoke.MEASURED_ARMS, result_path=result,
+        cost_must_match=arm in smoke.MEASURED_ARMS, result_path=paths.result_path,
     )  # fmt: skip
 
 
