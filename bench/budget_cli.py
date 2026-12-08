@@ -66,6 +66,30 @@ def _price_sha256() -> str:
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
+def stage_fixed_record(
+    budget_id: str, stage: str, header: dict[str, Any], model: str, authorised: dict[str, Any]
+) -> dict[str, Any]:
+    """The screening ``stage_fixed`` record (D5 396-402): the full header, ``r``/``price_date``/
+    ``policy_sha256`` copied from the stage's latest authorisation, and a copy of the price-table
+    entry of the stage's model, keyed by the resolved prefix. ``plan``/``plan_sha256`` are None for
+    screening (the confirmation writer, deferred, fills them at plan time). Raises
+    ``streamjson.UnpricedModel`` if the model has no list price."""
+    price = streamjson.price_for(model)  # raises UnpricedModel if unknown
+    prefix = max(k for k in streamjson.PRICE_TABLE if model.startswith(k))  # the resolved prefix
+    return {
+        "kind": "stage_fixed",
+        "budget_id": budget_id,
+        "stage": stage,
+        "header": header,
+        "r": authorised["r"],
+        "price_date": authorised["price_date"],
+        "policy_sha256": authorised["policy_sha256"],
+        "prices": {prefix: dataclasses.asdict(price)},
+        "plan": None,
+        "plan_sha256": None,
+    }
+
+
 def _policy_sha256(stage: str) -> str:
     """The resolved policy hash of ``stage``; refuses (spec l.383) a stage with no section in the
     policy, since `load_policy` resolves exactly one stage and raises when it is absent."""

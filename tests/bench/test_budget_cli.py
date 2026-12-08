@@ -749,3 +749,26 @@ def test_mutating_verbs_require_the_pinned_harness(
     assert _init(ws) == 2  # the mutating verb is gated on the harness
     assert _records(account) == []  # nothing written, no journal created
     assert cli.main(["budget", "status", "--out", str(ws)]) == 0  # status is NOT gated
+
+
+def test_stage_fixed_record_copies_the_authorisation_and_the_model_price() -> None:
+    auth = {"r": 500, "price_date": "2026-11-30", "policy_sha256": "a" * 64, "cap": 10_000}
+    header = {"campaign": "m5", "stage": "screening", "arms": ["baseline", "token-sparen"]}
+    rec = budget_cli.stage_fixed_record(
+        "b" * 32, "screening", header, "claude-sonnet-5-5-20261101", auth
+    )
+    assert rec["kind"] == "stage_fixed" and rec["stage"] == "screening"
+    assert (rec["r"], rec["price_date"], rec["policy_sha256"]) == (500, "2026-11-30", "a" * 64)
+    assert rec["plan"] is None and rec["plan_sha256"] is None
+    assert rec["header"] is header
+    # the price is keyed by the RESOLVED prefix (dated model id -> the prefix), not the full id
+    assert set(rec["prices"]) == {"claude-sonnet-5-5"}
+    assert rec["prices"]["claude-sonnet-5-5"]["input"] == 2.0
+
+
+def test_stage_fixed_record_refuses_an_unpriced_model() -> None:
+    from bench import streamjson
+
+    auth = {"r": 1, "price_date": "2026-11-30", "policy_sha256": "a" * 64}
+    with pytest.raises(streamjson.UnpricedModel):
+        budget_cli.stage_fixed_record("b" * 32, "screening", {}, "no-such-model", auth)
