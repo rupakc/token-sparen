@@ -19,6 +19,7 @@ or a real campaign (fixed by its first command) and holds one campaign.
 | `freeze --stage S --ref TAG` | read-only plugin export; real stages accept only their plain tag (`v0.5.0-screen1`, `v1.0.0-rc1`) |
 | `calibrate` | quota and disk projections for the power step (`calibration.json`) |
 | `run --stage S --campaign ID [--arms a,b] [--model ID] [--wait] [--plan-only] [--evidence-repo P] [--dry-run]` | runs or resumes a stage (confirmation runs need the committed plan hash in `--evidence-repo`) |
+| `smoke --stage S --campaign ID --arm A [--owner-approved-baseline] [--owner-approved-retry]` | one ungraded paid run of `django__django-9296` for a stage+arm, charged to `smoke-S`; writes `<out>/smoke/<stage>/<arm>-<rehearsal id>-<n>.json` and a `smoke_result` journal record (never feeds screening/power/gate/report; sets the `R` floor and gates a real `run`). Baseline first; another arm's first smoke needs `--owner-approved-baseline`; the 2nd/3rd attempt per rehearsal id needs `--owner-approved-retry` (at most three) |
 | `quota set --weekly P --five-hour P [--weekly-resets ISO] [--five-hour-resets ISO]` | the owner's `/usage` readings (account-wide) |
 | `invalidate --key ID \| --stage S --since ISO --reason TEXT` | reopens keys (never a graded confirmation run) |
 | `status` | final runs per arm and status, next key, last pause, breaker, last quota readings; no secrets |
@@ -35,7 +36,9 @@ or a real campaign (fixed by its first command) and holds one campaign.
 
 Exit codes of `run`: `0` complete, `3` weekly stop, `4` five-hour wait, `5` incomplete, `6`
 breaker, `7` auth, `8` token leak, `9` frozen plugin changed, `10` disk floor; `2` a refusal and
-`11` an anchor publication failure for every command.
+`11` an anchor publication failure for every command. Exit codes of `smoke`: `0` clean, `1`
+unclean, `3` too little budget left, `13` handed over for recovery (the run is left open), `2` a
+refusal.
 
 ## Real campaigns
 
