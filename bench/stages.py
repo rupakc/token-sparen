@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from bench import power
 from bench.arms import load_arms
+from bench.budget import State
 from bench.power import FlipModel, PowerPlan, PowerVerdict
 from bench.quota import QuotaPolicy
 from bench.scheduler import DISK_FLOOR_GB
@@ -192,6 +193,23 @@ class CostProjection:
         """Whether the projection plus the run cap ``r`` and max reservation ``m`` fit ``cap`` (spec
         794, inclusive)."""
         return self.micros(arms, planned_tasks) + r + m <= cap
+
+
+def screening_charges(state: State) -> dict[str, int]:
+    """Per-arm charge per task for screening (D7 835), from the budget journal: for each arm, the
+    sum of its screening runs' known + estimated charges (retries already included) divided by the
+    number of DISTINCT task instance ids across the screening runs — NOT the run count, which
+    retries and crashes inflate (spec 831). Each per-arm charge is rounded UP. Raises ``ValueError``
+    when there is no screening run (an empty journal cannot be projected)."""
+    runs = [r for r in state.runs.values() if r.scope == "screening"]
+    if not runs:
+        raise ValueError("no screening runs in the budget journal")
+    task_count = len({r.key_id.split("/")[4] for r in runs})
+    totals: dict[str, int] = {}
+    for run in runs:
+        arm = run.key_id.split("/")[2]
+        totals[arm] = totals.get(arm, 0) + run.known + run.estimated
+    return {arm: math.ceil(total / task_count) for arm, total in totals.items()}
 
 
 @dataclass(frozen=True)

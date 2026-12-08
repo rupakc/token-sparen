@@ -405,3 +405,49 @@ def test_cost_projection_fits_is_inclusive_at_the_cap() -> None:
     cost = p.micros({"baseline"}, 10)  # 15000
     assert p.fits({"baseline"}, 10, r=100, m=50, cap=cost + 150)  # exactly R+M left
     assert not p.fits({"baseline"}, 10, r=100, m=50, cap=cost + 149)  # one micro short
+
+
+def _screen_run(rid: str, arm: str, iid: str, known: int) -> Any:
+    from bench.budget import Run
+
+    return Run(
+        run_id=rid,
+        budget_id="b",
+        scope="screening",
+        key_id=f"c/screening/{arm}/0/{iid}",
+        attempt=1,
+        run_dir=rid,
+        r=1,
+        m=1,
+        cap=10,
+        rehearsal_id="a" * 64,
+        fingerprint="f" * 16,
+        known=known,
+    )
+
+
+def test_screening_charges_divides_by_distinct_tasks_not_run_count() -> None:
+    from bench.budget import State
+
+    s = State(host_id="h", salt="s")
+    rows = [  # baseline t1 runs twice (a retry) + t2; token-sparen t1 + t2
+        ("r1", "baseline", "t1", 10),
+        ("r2", "baseline", "t1", 20),
+        ("r3", "baseline", "t2", 30),
+        ("r4", "token-sparen", "t1", 5),
+        ("r5", "token-sparen", "t2", 7),
+    ]
+    for rid, arm, iid, known in rows:
+        s.runs[rid] = _screen_run(rid, arm, iid, known)
+    charges = stages.screening_charges(s)
+    assert charges == {
+        "baseline": 30,
+        "token-sparen": 6,
+    }  # ceil(60/2), ceil(12/2); 2 distinct tasks
+
+
+def test_screening_charges_refuses_an_empty_journal() -> None:
+    from bench.budget import State
+
+    with pytest.raises(ValueError, match="no screening runs"):
+        stages.screening_charges(State(host_id="h", salt="s"))
